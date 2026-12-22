@@ -12,9 +12,16 @@ from avito_search import search_real_avito
 DB_PATH = Path(__file__).with_name('searchschmot.sqlite3')
 
 ITEMS = [
-    dict(id='1', name='Nike Air Max 95', price=7500, size='42', color='бордовый', seller='личный', rating=4.9, reviews=38, note='Хвалят аккуратную упаковку', copy=False, delivery=True, city='Москва', url='https://www.avito.ru/', photo_url=''),
-    dict(id='2', name='Nike Air Max 95', price=6800, size='43', color='алый', seller='личный', rating=4.8, reviews=12, note='Есть отзыв о долгой отправке', copy=False, delivery=True, city='Казань', url='https://www.avito.ru/', photo_url=''),
+    dict(id='1', name='Nike Air Max 95', price=7500, size='42', color='бордовый',
+         seller='личный', rating=4.9, reviews=38,
+         note='Хвалят аккуратную упаковку', copy=False, delivery=True,
+         city='Москва', url='https://www.avito.ru/', photo_url=''),
+    dict(id='2', name='Nike Air Max 95', price=6800, size='43', color='алый',
+         seller='личный', rating=4.8, reviews=12,
+         note='Есть отзыв о долгой отправке', copy=False, delivery=True,
+         city='Казань', url='https://www.avito.ru/', photo_url=''),
 ]
+
 RED = {'красный', 'бордовый', 'алый', 'вишнёвый', 'вишневый', 'малиновый', 'винный', 'кирпичный'}
 ADMIN_ID = int(os.environ.get('ADMIN_ID', '0') or 0)
 
@@ -34,7 +41,8 @@ def load(uid):
     with _db() as conn:
         row = conn.execute('SELECT data FROM users WHERE id=?', (uid,)).fetchone()
     return json.loads(row[0]) if row else dict(
-        free=3, sizes={}, favorites=[], color='', mode='delivery', city='', state='', last_items=[]
+        free=3, sizes={}, favorites=[], color='', mode='delivery',
+        city='', state='', last_items=[]
     )
 
 
@@ -45,29 +53,57 @@ def save(uid, data):
 
 
 def matches(item, data, query):
-    if query.casefold().strip() not in item['name'].casefold():
+    q = query.casefold().strip(' .,!?')
+    name = (item.get('name') or '').casefold()
+    note = (item.get('note') or '').casefold()
+
+    if q and q not in name and q not in note:
         return False
-    size = data['sizes'].get('Обувь', '')
-    if size and item.get('size') and size != item['size']:
+
+    # Стоп-слова / копии
+    if item.get('copy'):
         return False
-    color = data['color'].casefold().strip()
-    if color and item.get('color') and color != item['color'] and not (color == 'красный' and item['color'] in RED):
+
+    # Продавец: если явно указан не личный — отсекаем
+    seller = item.get('seller', 'личный')
+    if seller and seller != 'личный':
         return False
-    if data['mode'] == 'delivery' and item.get('delivery') is False:
+
+    # Рейтинг: если есть и ниже 4.5 — отсекаем
+    rating = item.get('rating') or 0
+    if rating and rating < 4.5:
         return False
-    if data['mode'] == 'meeting' and data['city'] and item.get('city') and item['city'].casefold() != data['city'].casefold():
+
+    # Размер: если у пользователя выбран и у товара известен — сверяем
+    size = (data['sizes'].get('Обувь') or '').strip()
+    item_size = (item.get('size') or '').strip()
+    if size and item_size and size != item_size:
         return False
-    if item.get('seller') != 'личный' or item.get('copy'):
+
+    # Цвет: если у пользователя выбран и у товара известен — сверяем
+    color = (data.get('color') or '').casefold().strip()
+    item_color = (item.get('color') or '').casefold().strip()
+    if color and item_color:
+        if color != item_color and not (color == 'красный' and item_color in RED):
+            return False
+
+    # Доставка / встреча
+    if data.get('mode') == 'delivery' and item.get('delivery') is False:
         return False
-    if item.get('rating') and item['rating'] < 4.5:
-        return False
+    if data.get('mode') == 'meeting' and data.get('city'):
+        item_city = (item.get('city') or '').casefold().strip()
+        if item_city and item_city != data['city'].casefold().strip():
+            return False
+
     return True
 
 
 def _opener():
     proxy = os.environ.get('PROXY_URL')
     if proxy:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
+        )
     return urllib.request.build_opener()
 
 
@@ -142,12 +178,19 @@ def handle(uid, value, callback=False):
         send(uid, 'Оплата скоро. Напиши администратору, чтобы получить поиски.', MENU)
 
     elif value in ('sizes', '/sizes'):
-        send(uid, 'Мои размеры', [(f"{name} · {data['sizes'].get(name, '—')}", 'size:' + name) for name in ('Обувь', 'Штаны', 'Верх')])
+        send(uid, 'Мои размеры', [
+            (f"{name} · {data['sizes'].get(name, '—')}", 'size:' + name)
+            for name in ('Обувь', 'Штаны', 'Верх')
+        ])
 
     elif value.startswith('size:'):
         category = value.split(':', 1)[1]
         data['state'] = 'sizevalue:' + category
-        hints = {'Обувь': 'Измерь стопу от пятки до пальца стоя. Введи EU размер.', 'Штаны': 'Введи W/L или размер.', 'Верх': 'Введи размер, например M.'}
+        hints = {
+            'Обувь': 'Измерь стопу от пятки до пальца стоя. Введи EU размер.',
+            'Штаны': 'Введи W/L или размер.',
+            'Верх': 'Введи размер, например M.'
+        }
         send(uid, hints.get(category, 'Введи размер.'))
 
     elif value == 'color':
@@ -167,7 +210,8 @@ def handle(uid, value, callback=False):
         send(uid, 'Введи город встречи.')
 
     elif value in ('favorites', '/favorites'):
-        selected = [i for i in (data.get('last_items') or []) + ITEMS if str(i.get('id')) in map(str, data['favorites'])]
+        pool = (data.get('last_items') or []) + ITEMS
+        selected = [i for i in pool if str(i.get('id')) in map(str, data.get('favorites', []))]
         if not selected:
             send(uid, 'Избранное пока пусто.', MENU)
         for item in selected[:5]:
@@ -175,8 +219,8 @@ def handle(uid, value, callback=False):
 
     elif value.startswith('ai:'):
         item_id = value.split(':', 1)[1]
-        all_items = (data.get('last_items') or []) + ITEMS
-        item = next((i for i in all_items if str(i.get('id')) == str(item_id)), None)
+        pool = (data.get('last_items') or []) + ITEMS
+        item = next((i for i in pool if str(i.get('id')) == str(item_id)), None)
         if not item:
             send(uid, 'Товар не найден.', MENU)
         else:
@@ -194,11 +238,11 @@ def handle(uid, value, callback=False):
 
     elif value.startswith('fav:'):
         item_id = value.split(':', 1)[1]
-        if item_id in map(str, data['favorites']):
+        if item_id in map(str, data.get('favorites', [])):
             data['favorites'] = [x for x in data['favorites'] if str(x) != item_id]
             send(uid, 'Удалено из избранного.')
         else:
-            data['favorites'].append(item_id)
+            data.setdefault('favorites', []).append(item_id)
             send(uid, 'Добавлено в избранное.')
 
     elif value.startswith('/add_balance') and uid == ADMIN_ID:

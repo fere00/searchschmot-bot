@@ -101,45 +101,40 @@ def _normalize_items(raw_items, limit: int):
 def search_real_avito(query: str, limit: int = 10):
     """Поиск объявлений на Авито через Apify."""
     if not APIFY_TOKEN:
-        return [], "Ошибка: не задан APIFY_TOKEN в Render"
+        return [], "Ошибка: не задан APIFY_TOKEN"
 
     query = _clean(query)
     if not query:
-        return [], "Пустой поисковый запрос"
+        return [], "Пустой запрос"
 
     client = ApifyClient(APIFY_TOKEN)
-    search_url = f"https://www.avito.ru/all?q={urllib.parse.quote(query)}"
 
-    # Пробуем разные схемы входных данных актора
-    inputs = [
-        {"searchQueries": [query], "maxResults": limit, "maxItems": limit},
-        {"startUrls": [{"url": search_url}], "maxItems": limit},
-        {"startUrls": [search_url], "maxItems": limit},
-    ]
+    # Исправленный URL по всей России (вместо /all, который даёт 404)
+    search_url = f"https://www.avito.ru/rossiya?q={urllib.parse.quote(query)}"
 
-    last_error = None
-    for run_input in inputs:
-        try:
-            run = client.actor(ACTOR_ID).call(run_input=run_input)
+    run_input = {
+        "searchQueries": [query],
+        "startUrls": [{"url": search_url}],
+        "maxItems": limit,
+        "maxResults": limit,
+    }
 
-            if isinstance(run, dict):
-                dataset_id = run.get("defaultDatasetId")
-                status = run.get("status")
-            else:
-                dataset_id = getattr(run, "default_dataset_id", None)
-                status = getattr(run, "status", None)
+    try:
+        run = client.actor(ACTOR_ID).call(run_input=run_input)
 
-            if not dataset_id:
-                last_error = f"Apify не вернул dataset_id (status={status})"
-                continue
+        if isinstance(run, dict):
+            dataset_id = run.get("defaultDatasetId")
+        else:
+            dataset_id = getattr(run, "default_dataset_id", None)
 
-            raw_items = list(client.dataset(dataset_id).iterate_items())
-            if raw_items:
-                return _normalize_items(raw_items, limit), None
+        if not dataset_id:
+            return [], "Apify не вернул dataset_id"
 
-            # Если запуск прошёл, но пусто — сохраняем причину и пробуем следующий формат
-            last_error = f"Apify вернул 0 объявлений (status={status})"
-        except Exception as e:
-            last_error = f"Ошибка Apify: {e}"
+        raw_items = list(client.dataset(dataset_id).iterate_items())
+        if not raw_items:
+            return [], "Авито вернул 0 объявлений"
 
-    return [], last_error or "Авито ничего не вернул"
+        return _normalize_items(raw_items, limit), None
+
+    except Exception as e:
+        return [], f"Ошибка Apify: {e}"

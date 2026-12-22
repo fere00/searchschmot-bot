@@ -19,6 +19,22 @@ def _clean(text) -> str:
     return re.sub(r"\s+", " ", str(text)).strip()
 
 
+def _to_float(val) -> float:
+    try:
+        if isinstance(val, str):
+            val = val.replace(",", ".")
+        return float(val)
+    except Exception:
+        return 0.0
+
+
+def _to_int(val) -> int:
+    try:
+        return int(float(val))
+    except Exception:
+        return 0
+
+
 def _parse_price(value) -> int:
     if isinstance(value, (int, float)):
         return int(value)
@@ -41,10 +57,18 @@ def _detect_color(text: str) -> str:
     low = text.casefold()
     if any(root in low for root in RED_ROOTS):
         return "красный"
-    for color in ("чёрный", "черный", "белый", "синий", "голубой", "зелёный", "зеленый",
-                  "серый", "бежевый", "розовый", "жёлтый", "желтый"):
+    for color in (
+        "чёрный", "черный", "белый", "синий", "голубой",
+        "зелёный", "зеленый", "серый", "бежевый", "розовый", "жёлтый", "желтый",
+    ):
         if color in low:
-            return "чёрный" if color == "черный" else ("зелёный" if color == "зеленый" else ("жёлтый" if color == "желтый" else color))
+            if color == "черный":
+                return "чёрный"
+            if color == "зеленый":
+                return "зелёный"
+            if color == "желтый":
+                return "жёлтый"
+            return color
     return ""
 
 
@@ -53,31 +77,126 @@ def _is_copy(text: str) -> bool:
     return any(w in low for w in COPY_WORDS)
 
 
+def _clean_photo_url(url: str) -> str:
+    url = _clean(url)
+    if url.startswith("//"):
+        url = "https:" + url
+    return url
+
+
 def _extract_photo(item: dict) -> str:
-    photos = item.get("photos") or item.get("images") or item.get("imageUrls") or []
-    if isinstance(photos, list) and photos:
-        first = photos[0]
-        if isinstance(first, dict):
-            return first.get("url") or first.get("src") or first.get("imageUrl") or ""
-        return str(first)
+    candidates = [
+        item.get("photos"),
+        item.get("images"),
+        item.get("imageUrls"),
+        item.get("image"),
+        item.get("photo"),
+        item.get("mainPhoto"),
+        item.get("imageUrl"),
+        item.get("thumbnail"),
+        item.get("attachments"),
+    ]
+
+    for cand in candidates:
+        if not cand:
+            continue
+        if isinstance(cand, str):
+            return _clean_photo_url(cand)
+        if isinstance(cand, dict):
+            for k in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
+                if cand.get(k):
+                    return _clean_photo_url(cand[k])
+        if isinstance(cand, list) and cand:
+            first = cand[0]
+            if isinstance(first, str):
+                return _clean_photo_url(first)
+            if isinstance(first, dict):
+                for k in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
+                    if first.get(k):
+                        return _clean_photo_url(first[k])
     return ""
 
 
-def _normalize_items(raw_items, limit: int):
+def _normalize_url(raw_url: str, title: str, query: str) -> str:
+    url = _clean(raw_url)
+    if url:
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            url = "https://www.avito.ru" + url
+        elif not url.startswith("http"):
+            url = "https://www.avito.ru/" + url.lstrip("/")
+
+        # Битый URL вида avito.ru/123456789 (без слага) отдаёт 404
+        path = urllib.parse.urlparse(url).path
+        if re.fullmatch(r"/\d+", path):
+            url = ""
+        elif "avito.ru" in url and path.strip("/") == "":
+            url = ""
+
+    if not url:
+        search_text = title or query
+        url = "https://www.avito.ru/rossiya?q=" + urllib.parse.quote(search_text)
+
+    return url
+
+
+def _normalize_items(raw_items, limit: int, query: str):
     result = []
     for idx, item in enumerate(raw_items):
         if len(result) >= limit:
             break
 
-        title = _clean(item.get("title") or item.get("name") or "Без названия")
-        description = _clean(item.get("description") or "")
+        title = _clean(
+            item.get("title") or item.get("name") or item.get("titleText") or "Без названия"
+        )
+        description = _clean(
+            item.get("description") or item.get("body") or item.get("descriptionText") or ""
+        )
         full_text = f"{title} {description}"
 
-        price = _parse_price(item.get("price"))
-        url = item.get("url") or item.get("link") or ""
-        item_id = str(item.get("id") or item.get("itemId") or idx + 1)
-        if not url and item_id.isdigit():
-            url = f"https://www.avito.ru/{item_id}"
+        price = _parse_price(
+            item.get("price") or item.get("priceValue") or item.get("priceRaw")
+        )
+
+        raw_url = (
+            item.get("url")
+            or item.get("link")
+            or item.get("sourceUrl")
+            or item.get("detailUrl")
+            or item.get("href")
+            or item.get("urlPath")
+            or ""
+        )
+        url = _normalize_url(raw_url, title, query)
+
+        item_id = str(item.get("id") or item.get("itemId") or item.get("adId") or idx + 1)
+
+        seller_obj = item.get("seller") if isinstance(item.get("seller"), dict) else {}
+        rating = _to_float(
+            item.get("sellerRating")
+            or item.get("rating")
+            or seller_obj.get("rating")
+            or 0
+        )
+        reviews = _to_int(
+            item.get("sellerReviews")
+            or item.get("reviews")
+            or item.get("reviewsCount")
+            or seller_obj.get("reviewsCount")
+            or seller_obj.get("reviews")
+            or 0
+        )
+
+        location = item.get("location") or item.get("city") or item.get("address")
+        if isinstance(location, dict):
+            location = (
+                location.get("name")
+                or location.get("city")
+                or location.get("address")
+                or ""
+            )
+        location = _clean(location)
 
         result.append({
             "id": item_id,
@@ -86,20 +205,19 @@ def _normalize_items(raw_items, limit: int):
             "size": _clean(item.get("size")) or _detect_size(full_text),
             "color": _clean(item.get("color")) or _detect_color(full_text),
             "seller": "личный",
-            "rating": item.get("sellerRating") or item.get("rating") or 0,
-            "reviews": item.get("sellerReviews") or item.get("reviews") or 0,
+            "rating": rating,
+            "reviews": reviews,
             "note": description[:150] if description else title,
             "copy": bool(item.get("isCopy")) or _is_copy(full_text),
             "delivery": item.get("delivery", True),
-            "city": _clean(item.get("location") or item.get("city") or ""),
+            "city": location,
             "url": url,
             "photo_url": _extract_photo(item),
         })
     return result
 
 
-def search_real_avito(query: str, limit: int = 10):
-    """Поиск объявлений на Авито через Apify."""
+def search_real_avito(query: str, limit: int = 5):
     if not APIFY_TOKEN:
         return [], "Ошибка: не задан APIFY_TOKEN"
 
@@ -108,8 +226,6 @@ def search_real_avito(query: str, limit: int = 10):
         return [], "Пустой запрос"
 
     client = ApifyClient(APIFY_TOKEN)
-
-    # Исправленный URL по всей России (вместо /all, который даёт 404)
     search_url = f"https://www.avito.ru/rossiya?q={urllib.parse.quote(query)}"
 
     run_input = {
@@ -134,7 +250,7 @@ def search_real_avito(query: str, limit: int = 10):
         if not raw_items:
             return [], "Авито вернул 0 объявлений"
 
-        return _normalize_items(raw_items, limit), None
+        return _normalize_items(raw_items, limit, query), None
 
     except Exception as e:
         return [], f"Ошибка Apify: {e}"

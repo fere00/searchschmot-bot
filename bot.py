@@ -5,15 +5,15 @@ import urllib.request
 from pathlib import Path
 from threading import Thread
 from flask import Flask, request, jsonify
+
 from ai_check import check_legit, rate_seller
+from avito_search import search_real_avito
 
 DB_PATH = Path(__file__).with_name('searchschmot.sqlite3')
 
 ITEMS = [
-    dict(id=1, name='Nike Air Max 95', price=7500, size='42', color='бордовый', seller='личный', rating=4.9, reviews=38, note='Хвалят аккуратную упаковку', copy=False, delivery=True, city='Москва', url='https://www.avito.ru/', photo_url=''),
-    dict(id=2, name='Nike Air Max 95', price=6800, size='43', color='алый', seller='личный', rating=4.8, reviews=12, note='Есть отзыв о долгой отправке', copy=False, delivery=True, city='Казань', url='https://www.avito.ru/', photo_url=''),
-    dict(id=3, name='Nike Air Max 95', price=4200, size='42', color='красный', seller='массовый', rating=4.6, reviews=90, note='Есть жалобы на копии', copy=True, delivery=True, city='Москва', url='https://www.avito.ru/', photo_url=''),
-    dict(id=4, name='Nike Air Max 95', price=8100, size='42', color='вишнёвый', seller='личный', rating=4.9, reviews=21, note='Хвалят состояние', copy=False, delivery=False, city='Москва', url='https://www.avito.ru/', photo_url=''),
+    dict(id='1', name='Nike Air Max 95', price=7500, size='42', color='бордовый', seller='личный', rating=4.9, reviews=38, note='Хвалят аккуратную упаковку', copy=False, delivery=True, city='Москва', url='https://www.avito.ru/', photo_url=''),
+    dict(id='2', name='Nike Air Max 95', price=6800, size='43', color='алый', seller='личный', rating=4.8, reviews=12, note='Есть отзыв о долгой отправке', copy=False, delivery=True, city='Казань', url='https://www.avito.ru/', photo_url=''),
 ]
 RED = {'красный', 'бордовый', 'алый', 'вишнёвый', 'вишневый', 'малиновый', 'винный', 'кирпичный'}
 ADMIN_ID = int(os.environ.get('ADMIN_ID', '0') or 0)
@@ -34,7 +34,7 @@ def load(uid):
     with _db() as conn:
         row = conn.execute('SELECT data FROM users WHERE id=?', (uid,)).fetchone()
     return json.loads(row[0]) if row else dict(
-        free=3, sizes={}, favorites=[], color='', mode='delivery', city='', state=''
+        free=3, sizes={}, favorites=[], color='', mode='delivery', city='', state='', last_items=[]
     )
 
 
@@ -48,18 +48,18 @@ def matches(item, data, query):
     if query.casefold().strip() not in item['name'].casefold():
         return False
     size = data['sizes'].get('Обувь', '')
-    if size and size != item['size']:
+    if size and item.get('size') and size != item['size']:
         return False
     color = data['color'].casefold().strip()
-    if color and color != item['color'] and not (color == 'красный' and item['color'] in RED):
+    if color and item.get('color') and color != item['color'] and not (color == 'красный' and item['color'] in RED):
         return False
-    if data['mode'] == 'delivery' and not item['delivery']:
+    if data['mode'] == 'delivery' and item.get('delivery') is False:
         return False
-    if data['mode'] == 'meeting' and item['city'].casefold() != item['city'].casefold():
+    if data['mode'] == 'meeting' and data['city'] and item.get('city') and item['city'].casefold() != data['city'].casefold():
         return False
-    if item['seller'] != 'личный' or item['copy']:
+    if item.get('seller') != 'личный' or item.get('copy'):
         return False
-    if item['rating'] and item['rating'] < 4.5:
+    if item.get('rating') and item['rating'] < 4.5:
         return False
     return True
 
@@ -67,9 +67,7 @@ def matches(item, data, query):
 def _opener():
     proxy = os.environ.get('PROXY_URL')
     if proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
-        )
+        return urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
     return urllib.request.build_opener()
 
 
@@ -83,7 +81,7 @@ def api(method, payload):
     with _opener().open(req, timeout=40) as response:
         result = json.load(response)
     if not result.get('ok'):
-        raise RuntimeError('Telegram API error')
+        raise RuntimeError('Telegram API error: ' + str(result.get('description', '')))
     return result['result']
 
 
@@ -109,12 +107,12 @@ MENU = [
 def card(uid, item):
     text = (
         f"{item['name']} — {item['price']} ₽\n"
-        f"Размер {item['size']} · {item['color']}\n"
-        f"⭐ {item['rating']} · {item['reviews']} отзывов\n"
-        f"📍 {item['city']}\n"
-        f"👤 {'Массовый продавец' if item['seller'] == 'массовый' else 'Похоже на личную продажу'}\n"
-        f"{item['note']}\n"
-        f"🔗 {item.get('url', '')}\n"
+        f"Размер {item.get('size') or '—'} · {item.get('color') or '—'}\n"
+        f"⭐ {item.get('rating') or '—'} · {item.get('reviews') or 0} отзывов\n"
+        f"📍 {item.get('city') or '—'}\n"
+        f"👤 Похоже на личную продажу\n"
+        f"{item.get('note') or ''}\n"
+        f"🔗 {item.get('url') or ''}\n"
         "SearchSchmot · подлинность не подтверждена"
     )
     send(uid, text, [
@@ -169,15 +167,16 @@ def handle(uid, value, callback=False):
         send(uid, 'Введи город встречи.')
 
     elif value in ('favorites', '/favorites'):
-        selected = [i for i in ITEMS if i['id'] in data['favorites']]
+        selected = [i for i in (data.get('last_items') or []) + ITEMS if str(i.get('id')) in map(str, data['favorites'])]
         if not selected:
             send(uid, 'Избранное пока пусто.', MENU)
-        for item in selected:
+        for item in selected[:5]:
             card(uid, item)
 
     elif value.startswith('ai:'):
-        item_id = int(value.split(':')[1])
-        item = next((i for i in ITEMS if i['id'] == item_id), None)
+        item_id = value.split(':', 1)[1]
+        all_items = (data.get('last_items') or []) + ITEMS
+        item = next((i for i in all_items if str(i.get('id')) == str(item_id)), None)
         if not item:
             send(uid, 'Товар не найден.', MENU)
         else:
@@ -194,9 +193,9 @@ def handle(uid, value, callback=False):
             )
 
     elif value.startswith('fav:'):
-        item_id = int(value.split(':')[1])
-        if item_id in data['favorites']:
-            data['favorites'].remove(item_id)
+        item_id = value.split(':', 1)[1]
+        if item_id in map(str, data['favorites']):
+            data['favorites'] = [x for x in data['favorites'] if str(x) != item_id]
             send(uid, 'Удалено из избранного.')
         else:
             data['favorites'].append(item_id)
@@ -232,14 +231,20 @@ def handle(uid, value, callback=False):
             if data['free'] <= 0:
                 send(uid, 'Бесплатные поиски закончились.', MENU)
             else:
-                found = [i for i in ITEMS if matches(i, data, value)][:5]
-                if found:
-                    data['free'] -= 1
-                    for item in found:
-                        card(uid, item)
-                    send(uid, f"Осталось поисков: {data['free']}", MENU)
+                send(uid, '🔎 Ищу на Авито...')
+                real_items, err = search_real_avito(value, limit=10)
+                if err:
+                    send(uid, f"⚠️ {err}\nПопробуй позже.", MENU)
                 else:
-                    send(uid, 'По вашим параметрам ничего не найдено.', [('Изменить цвет', 'color'), ('Получение', 'mode'), ('Мои размеры', 'sizes'), ('Меню', 'menu')])
+                    found = [i for i in real_items if matches(i, data, value)][:5]
+                    if found:
+                        data['free'] -= 1
+                        data['last_items'] = found
+                        for item in found:
+                            card(uid, item)
+                        send(uid, f"Осталось поисков: {data['free']}", MENU)
+                    else:
+                        send(uid, f"Найдено {len(real_items)} объявлений, но все отсеяны фильтрами.", MENU)
     else:
         send(uid, 'Выбери действие.', MENU)
 

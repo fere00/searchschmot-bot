@@ -3,6 +3,7 @@ import urllib.request
 from google import genai
 
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+MODEL = "gemini-3.5-flash-lite"
 
 
 def _download_image(url: str):
@@ -33,7 +34,7 @@ def check_legit(photo_url: str, description: str) -> str:
             "'похоже на оригинал', 'есть подозрения' или 'не могу определить'."
         )
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL,
             contents=parts,
         )
         return (resp.text or "").strip()
@@ -49,7 +50,7 @@ def rate_seller(rating: float, reviews: int, description: str) -> str:
             "Ответь одним словом: 'надёжный', 'средний' или 'высокий риск'."
         )
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL,
             contents=prompt,
         )
         return (resp.text or "").strip()

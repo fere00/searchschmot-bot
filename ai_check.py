@@ -44,30 +44,27 @@ def check_legit(photo_url: str, description: str) -> str:
         return "Ошибка ИИ: не задан GEMINI_API_KEY"
 
     try:
-        img = _download_image(photo_url)
-        parts = []
-        if img:
-            data, mime = img
-            parts.append(types.Part.from_bytes(data=data, mime_type=mime))
-            photo_note = "Фото загружено и передано тебе."
-        else:
-            photo_note = "Фото недоступно. Оцени только по описанию."
+        if not photo_url:
+            return "Фото отсутствует в данных объявления (Apify не отдал ссылку)."
 
-        parts.append(
+        img = _download_image(photo_url)
+        if not img:
+            return "Ссылка на фото есть, но не удалось скачать (Авито блокирует загрузку с сервера)."
+
+        data, mime = img
+        parts = [
+            types.Part.from_bytes(data=data, mime_type=mime),
             "Ты эксперт по проверке подлинности товаров (одежда, кроссовки). "
-            f"Описание: {description}. {photo_note} "
+            f"Описание: {description}. Фото загружено и передано тебе. "
             "Ответь кратко, одним предложением: "
             "'похоже на оригинал', 'есть подозрения' или 'не могу определить'."
-        )
+        ]
 
         resp = client.models.generate_content(
             model=MODEL,
             contents=parts,
         )
-        text = (resp.text or "").strip()
-        if not img:
-            text += " (анализ только по описанию, без фото)"
-        return text[:300]
+        return (resp.text or "").strip()[:300]
     except Exception as e:
         return f"Ошибка ИИ: {str(e)[:120]}"
 

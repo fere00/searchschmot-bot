@@ -1,4 +1,5 @@
 import os
+import urllib.parse
 import urllib.request
 from google import genai
 from google.genai import types
@@ -13,27 +14,45 @@ def _get_client():
     return genai.Client(api_key=key)
 
 
+def _fetch(url: str):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as r:
+        data = r.read()
+        mime = r.headers.get("Content-Type", "image/jpeg")
+        if not mime.startswith("image/"):
+            mime = "image/jpeg"
+        return data, mime
+
+
 def _download_image(url: str):
     if not url or not url.startswith(("http://", "https://")):
         return None
+
+    # 1. Пробуем скачать напрямую
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-                ),
-                "Referer": "https://www.avito.ru/",
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = r.read()
-            mime = r.headers.get("Content-Type", "image/jpeg")
-            if not mime.startswith("image/"):
-                mime = "image/jpeg"
-        return data, mime
+        return _fetch(url)
+    except Exception:
+        pass
+
+    # 2. Через бесплатный image-прокси wsrv.nl
+    try:
+        proxied = "https://wsrv.nl/?url=" + urllib.parse.quote(url, safe="")
+        return _fetch(proxied)
+    except Exception:
+        pass
+
+    # 3. Через бесплатный CORS-прокси allorigins
+    try:
+        proxied = "https://api.allorigins.win/raw?url=" + urllib.parse.quote(url, safe="")
+        return _fetch(proxied)
     except Exception:
         return None
 
@@ -45,11 +64,11 @@ def check_legit(photo_url: str, description: str) -> str:
 
     try:
         if not photo_url:
-            return "Фото отсутствует в данных объявления (Apify не отдал ссылку)."
+            return "Фото отсутствует в данных объявления."
 
         img = _download_image(photo_url)
         if not img:
-            return "Ссылка на фото есть, но не удалось скачать (Авито блокирует загрузку с сервера)."
+            return "Не удалось скачать фото даже через прокси."
 
         data, mime = img
         parts = [

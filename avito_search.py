@@ -79,41 +79,42 @@ def _is_copy(text: str) -> bool:
 
 def _clean_photo_url(url: str) -> str:
     url = _clean(url)
+    if not url:
+        return ""
     if url.startswith("//"):
         url = "https:" + url
+    elif url.startswith("/"):
+        url = "https://www.avito.ru" + url
+    elif not url.startswith(("http://", "https://")):
+        url = "https://" + url
     return url
 
 
 def _extract_photo(item: dict) -> str:
-    candidates = [
-        item.get("photos"),
-        item.get("images"),
-        item.get("imageUrls"),
-        item.get("image"),
-        item.get("photo"),
-        item.get("mainPhoto"),
-        item.get("imageUrl"),
-        item.get("thumbnail"),
-        item.get("attachments"),
-    ]
-
-    for cand in candidates:
-        if not cand:
+    # Перебираем все возможные поля, где Apify может отдавать фото
+    keys = (
+        "image_urls", "images", "photos", "imageUrls", "image",
+        "photo", "mainPhoto", "imageUrl", "thumbnail", "attachments",
+        "preview", "picture", "pictures",
+    )
+    for key in keys:
+        val = item.get(key)
+        if not val:
             continue
-        if isinstance(cand, str):
-            return _clean_photo_url(cand)
-        if isinstance(cand, dict):
-            for k in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
-                if cand.get(k):
-                    return _clean_photo_url(cand[k])
-        if isinstance(cand, list) and cand:
-            first = cand[0]
+        if isinstance(val, str):
+            return _clean_photo_url(val)
+        if isinstance(val, dict):
+            for sub in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
+                if val.get(sub):
+                    return _clean_photo_url(val[sub])
+        if isinstance(val, list) and val:
+            first = val[0]
             if isinstance(first, str):
                 return _clean_photo_url(first)
             if isinstance(first, dict):
-                for k in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
-                    if first.get(k):
-                        return _clean_photo_url(first[k])
+                for sub in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
+                    if first.get(sub):
+                        return _clean_photo_url(first[sub])
     return ""
 
 
@@ -124,21 +125,19 @@ def _normalize_url(raw_url: str, title: str, query: str) -> str:
             url = "https:" + url
         elif url.startswith("/"):
             url = "https://www.avito.ru" + url
-        elif not url.startswith("http"):
+        elif not url.startswith(("http://", "https://")):
             url = "https://www.avito.ru/" + url.lstrip("/")
 
-        # Битый URL вида avito.ru/123456789 (без слага) отдаёт 404
-        path = urllib.parse.urlparse(url).path
-        if re.fullmatch(r"/\d+", path):
-            url = ""
-        elif "avito.ru" in url and path.strip("/") == "":
-            url = ""
+        # Если пришла нормальная ссылка на объявление Авито (со слагом) — используем её
+        parsed = urllib.parse.urlparse(url)
+        path = parsed.path.rstrip("/")
+        # Отсекаем битые ссылки вида /123456789 (без текста объявления)
+        if "avito.ru" in parsed.netloc and path and not re.fullmatch(r"/\d+", path):
+            return url
 
-    if not url:
-        search_text = title or query
-        url = "https://www.avito.ru/rossiya?q=" + urllib.parse.quote(search_text)
-
-    return url
+    # Запасной вариант: поиск Авито по названию товара
+    search_text = title or query
+    return "https://www.avito.ru/rossiya?q=" + urllib.parse.quote(search_text)
 
 
 def _normalize_items(raw_items, limit: int, query: str):
@@ -161,6 +160,8 @@ def _normalize_items(raw_items, limit: int, query: str):
 
         raw_url = (
             item.get("url")
+            or item.get("avito_url")
+            or item.get("avitoUrl")
             or item.get("link")
             or item.get("sourceUrl")
             or item.get("detailUrl")
@@ -170,7 +171,9 @@ def _normalize_items(raw_items, limit: int, query: str):
         )
         url = _normalize_url(raw_url, title, query)
 
-        item_id = str(item.get("id") or item.get("itemId") or item.get("adId") or idx + 1)
+        item_id = str(
+            item.get("id") or item.get("itemId") or item.get("adId") or idx + 1
+        )
 
         seller_obj = item.get("seller") if isinstance(item.get("seller"), dict) else {}
         rating = _to_float(
@@ -233,6 +236,7 @@ def search_real_avito(query: str, limit: int = 5):
         "startUrls": [{"url": search_url}],
         "maxItems": limit,
         "maxResults": limit,
+        "fullDetails": True,   # важно: заставляет Apify отдавать ссылки и фото
     }
 
     try:

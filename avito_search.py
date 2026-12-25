@@ -155,6 +155,9 @@ def _normalize_size(raw) -> str:
     s = _clean(raw).upper()
     if not s:
         return ""
+    letter = re.search(r"(?<![A-ZА-Я0-9])(XXL|XXS|XL|XS|[SML])(?![A-ZА-Я0-9])", s)
+    if letter:
+        return letter.group(1)
     m = re.search(r"\b(3[5-9]|4[0-9])\b", s)
     if m:
         return m.group(1)
@@ -164,7 +167,7 @@ def _normalize_size(raw) -> str:
     m = re.search(r"\b(W\d{2})\s*[/\- ]?\s*(L\d{2})\b", s)
     if m:
         return f"{m.group(1)}/{m.group(2)}"
-    return s[:12]
+    return ""
 
 
 def _detect_size(text: str, params: dict) -> str:
@@ -173,7 +176,7 @@ def _detect_size(text: str, params: dict) -> str:
             norm = _normalize_size(v)
             if norm:
                 return norm
-    m = re.search(r"(?:размер|р-р|р-р\.|eu)\s*[:№]?\s*(3[5-9]|4[0-9])\b", text, re.IGNORECASE)
+    m = re.search(r"(?:размер(?: одежды| обуви)?|р-р\.?|eu)\s*[:№]?\s*(XXL|XXS|XL|XS|[SML]|[3-5][0-9])\b", text, re.IGNORECASE)
     if m:
         return m.group(1)
     m = re.search(r"\b(XXS|XS|XL|XXL)\b", text.upper())
@@ -369,10 +372,8 @@ def search_real_avito(query: str, limit: int = 20, size: str = "", color: str = 
         return [], "Пустой запрос"
 
     parts = [query]
-    if size:
-        parts.append(_clean(size))
-    if color:
-        parts.append(_clean(color))
+    # Sizes and colors often appear only in listing attributes or photos.
+    # Searching for literal "L" in the title can hide relevant listings.
     search_query = " ".join(p for p in parts if p)
 
     # Use the Apify HTTP API directly to avoid SDK version differences.

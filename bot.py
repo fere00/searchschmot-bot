@@ -169,9 +169,9 @@ def perform_search(uid, d, query, category):
     elif candidates:
         send(uid, "Проверяю подходящие объявления. Это может занять до минуты.")
         pool = ThreadPoolExecutor(max_workers=4)
-        futures = {pool.submit(analyze, item): item for item in candidates[:12]}
+        futures = {pool.submit(analyze, item): item for item in candidates[:20]}
         try:
-            for future in as_completed(futures, timeout=60):
+            for future in as_completed(futures, timeout=90):
                 try:
                     ai, error = future.result()
                 except Exception:
@@ -205,9 +205,17 @@ def perform_search(uid, d, query, category):
             card(uid, item)
         send(uid, "Подборка готова.", HOME)
     else:
-        problem = next((x for x in failures if "ИИ" in x or "Модель" in x or "Сервис" in x), "")
-        send(uid, (problem + ". " if problem else "") +
-             "Подходящих объявлений не найдено среди проверенных. Можно изменить фильтры.", MENU)
+        from collections import Counter
+        counts = Counter(failures)
+        labels = {"size": "размер не совпал или не указан", "color": "цвет не подтверждён",
+                  "seller": "тип продавца не подтверждён", "copy": "признаки копии",
+                  "original_unknown": "оригинальность не установлена", "basic": "цена или получение"}
+        reasons = [f"{labels.get(k, k)} — {v}" for k, v in counts.most_common(5)]
+        if len(candidates) < len(items):
+            reasons.append(f"Не прошли базовые фильтры — {len(items) - len(candidates)}")
+        send(uid, "Среди проверенных карточек совпадений нет.\n" +
+             ("Причины: " + "; ".join(reasons) if reasons else "Недостаточно данных для проверки.") +
+             "\nНастройки можно изменить в фильтрах.", MENU)
 
 def begin_query(uid, d, query):
     category = category_for(query)

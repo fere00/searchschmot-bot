@@ -64,13 +64,21 @@ def api(method, payload):
         raise RuntimeError("Telegram API error")
     return result["result"]
 
-HOME = [("🔎 Поиск", "search"), ("🎛 Фильтры", "filters"), ("❤️ Избранное", "favorites")]
+HOME = [("🔎 Поиск", "search"), ("🎛 Фильтры", "filters"), ("❤️ Избранное", "favorites"),
+        ("💳 Баланс", "balance")]
 MENU = [("📏 Размеры", "sizes"), ("🎨 Цвет", "color"), ("💰 Цена", "price"),
         ("👤 Продавцы", "sellers"), ("✨ Оригинал", "original"), ("🚚 Получение", "mode"),
-        ("🔄 Сбросить фильтры", "reset_filters"), ("💳 Баланс", "balance"), ("⬅️ Меню", "menu")]
+        ("♻️ Сбросить фильтр", "reset_menu"), ("🔄 Сбросить всё", "reset_filters"), ("⬅️ Меню", "menu")]
 
-def send(uid, text, buttons=None):
+RESET = [("📏 Все размеры", "reset:sizes"), ("🎨 Цвет", "reset:color"),
+         ("💰 Цена", "reset:price"), ("👤 Продавцы", "reset:sellers"),
+         ("🛡️ Оригинальность", "reset:original"), ("🚚 Получение", "reset:mode"),
+         ("⬅️ Фильтры", "filters")]
+
+def send(uid, text, buttons=None, parse_mode=None):
     payload = dict(chat_id=uid, text=text[:4000])
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": [
             [{"text": label, ("url" if value.startswith("https://") else "callback_data"): value}]
@@ -78,9 +86,10 @@ def send(uid, text, buttons=None):
     api("sendMessage", payload)
 
 def card(uid, item):
+    from html import escape
     ai = item.get("analysis") or {}
-    seller = {"private": "Личная продажа", "secondhand": "Секонд-хенд",
-              "mass_copy": "Признаки массовой продажи копий", "unknown": "Не определён"}.get(ai.get("seller_type"), "Не определён")
+    seller = {"private": "Личная продажа", "secondhand": "Сешка",
+              "mass_copy": "Признаки пальшопа", "unknown": "Не определён"}.get(ai.get("seller_type"), "Не определён")
     reasons = ai.get("authenticity_reasons") or []
     seller_reasons = ai.get("seller_reasons") or []
     problems = ai.get("problems") or []
@@ -88,17 +97,23 @@ def card(uid, item):
         return "; ".join(str(v) for v in values[:3])[:350] if isinstance(values, list) else ""
     rating = item.get("rating")
     rating_text = f"⭐ {rating} · {item.get('reviews') or 0} отзывов" if rating else "⭐ Рейтинг неизвестен"
-    original = "Есть признаки оригинальности" if ai.get("authenticity") == "positive_signs" else "Подлинность не установлена"
-    text = (f"{item['name']} — {item.get('price') or '—'} ₽\n"
-        f"📏 {item.get('size') or '—'} {'✓' if item.get('size') else ''}\n"
-        f"🎨 {ai.get('color') or item.get('color') or '—'} {'✓' if ai.get('color') or item.get('color') else ''}\n"
-        f"👤 {seller}\n{original}\n"
-        f"Почему: {short(reasons) or 'Недостаточно данных'}\n"
-        f"Продавец: {short(seller_reasons) or 'Недостаточно данных'}\n"
-        f"Проблемы: {short(problems) or 'Нет сведений'}\n"
-        f"{rating_text}\n"
-        "ИИ может ошибаться. Подлинность не гарантирована.\n"
-        f"Отзывы: {ai.get('review_summary') or 'Тексты отзывов недоступны'}")
+    original = {"positive_signs": "🛡️ Есть признаки оригинальности",
+                "copy_signs": "🛡️ Есть признаки копии"}.get(ai.get("authenticity"), "🛡️ Подлинность не установлена")
+    def esc(value):
+        return escape(str(value))
+    def quote(value):
+        return "<blockquote>" + esc(value) + "</blockquote>"
+    text = (f"<b>{esc(str(item['name'])[:200])} — {esc(item.get('price') or '—')} ₽</b>\n"
+        f"📏 {esc(item.get('size') or '—')} {'✓' if item.get('size') else ''}\n"
+        f"🎨 {esc(ai.get('color') or item.get('color') or '—')} {'✓' if ai.get('color') or item.get('color') else ''}\n"
+        f"{original}\n"
+        f"{quote((item.get('description') or 'Описание отсутствует')[:300])}\n"
+        f"👤 {esc(seller)} · {esc(rating_text)}\n"
+        f"{quote('Принцип оценки: ' + (short(reasons) or 'Недостаточно данных'))}\n"
+        f"{quote('Продавец: ' + (short(seller_reasons) or 'Недостаточно данных'))}\n"
+        f"{quote('Проблемы: ' + (short(problems) or 'Нет сведений'))}\n"
+        f"Отзывы: {esc(str(ai.get('review_summary') or 'Тексты отзывов недоступны')[:400])}\n"
+        f"{quote('ИИ может ошибаться. Подлинность не гарантирована.')}")
     buttons = [("❤️ В избранное / убрать", "fav:" + str(item["id"])),
                ("📋 Полный отчёт", "report:" + str(item["id"]))]
     url = item.get("url") or ""
@@ -112,11 +127,11 @@ def card(uid, item):
             [{"text": label, ("url" if value.startswith("https://") else "callback_data"): value}]
             for label, value in buttons]}
         try:
-            api("sendPhoto", dict(chat_id=uid, photo=photo, caption=text, reply_markup=keyboard))
+            api("sendPhoto", dict(chat_id=uid, photo=photo, caption=text, parse_mode="HTML", reply_markup=keyboard))
             return
         except Exception:
             pass  # Telegram may be unable to fetch the image.
-    send(uid, text, buttons)
+    send(uid, text, buttons, parse_mode="HTML")
 
 def report(uid, item):
     ai = item.get("analysis") or {}
@@ -197,10 +212,15 @@ def perform_search(uid, d, query, category):
     if found:
         if any(item.get("partial") for item in found):
             send(uid, "Источник завершился по времени. Показываю собранные объявления.")
-        d["last_items"] = {str(i["id"]): i for i in found}
-        if not admin:
-            d["free"] -= 1
-        save(uid, d)
+        # Searches can take minutes. Preserve settings edited while one runs.
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
+            latest = json.loads(row[0]) if row else d.copy()
+            latest["last_items"] = {str(i["id"]): i for i in found}
+            if not admin:
+                latest["free"] = max(0, latest.get("free", 0) - 1)
+            c.execute("INSERT OR REPLACE INTO users VALUES (?,?)", (uid, json.dumps(latest, ensure_ascii=False)))
         for item in found:
             card(uid, item)
         send(uid, "Подборка готова.", HOME)
@@ -221,10 +241,12 @@ def begin_query(uid, d, query):
     category = category_for(query)
     if category:
         d["state"] = ""
+        save(uid, d)
         perform_search(uid, d, query, category)
     else:
         d["pending_query"] = query
         d["state"] = "category"
+        save(uid, d)
         send(uid, "К какой категории относится вещь?", [(c, "category:" + str(n)) for n, c in enumerate(CATEGORIES)])
 
 def photo_data(file_id):
@@ -255,6 +277,7 @@ def handle_photo(uid, photo, caption=""):
         query = str(result.get("query_ru") or result.get("query_en") or "").strip()
         if query:
             begin_query(uid, d, query)
+            return
         else:
             d["state"] = "query"
             send(uid, "Не удалось определить модель. Напиши название вещи.")
@@ -263,6 +286,13 @@ def handle_photo(uid, photo, caption=""):
 def handle(uid, value, callback=False):
     d = load(uid)
     admin = bool(ADMIN) and str(uid) == ADMIN
+    value = {"/filters": "filters", "/color": "color", "/price": "price",
+             "/sellers": "sellers", "/original": "original", "/mode": "mode"}.get(value, value)
+    if value == "/cancel":
+        d["state"], d["flow"], d["pending_query"] = "", False, ""
+        save(uid, d)
+        send(uid, "Действие отменено. Фильтры сохранены.", HOME)
+        return
     if value in ("/start", "menu"):
         d["state"] = ""
         d["flow"] = False
@@ -272,6 +302,29 @@ def handle(uid, value, callback=False):
     elif value == "filters":
         d["state"], d["flow"] = "", False
         send(uid, "Фильтры необязательны. Настройки сохраняются до сброса.", MENU)
+    elif value == "reset_menu":
+        d["state"], d["flow"] = "", False
+        send(uid, "Какой фильтр сбросить?", RESET)
+    elif value.startswith("reset:"):
+        key = value.split(":", 1)[1]
+        if key == "sizes":
+            buttons = [(c, "clear:" + str(n)) for n, c in enumerate(CATEGORIES)]
+            send(uid, "Выбери размер по категории для сброса.", buttons + [("⬅️ Назад", "reset_menu")])
+            d["state"] = ""
+        elif key in ("color", "price", "sellers", "original", "mode"):
+            if key == "color":
+                d["color"] = ""
+            elif key == "price":
+                d["min_price"], d["max_price"] = None, None
+            elif key == "sellers":
+                d["seller_mode"] = "all"
+            elif key == "original":
+                d["original_mode"] = False
+            elif key == "mode":
+                d["mode"], d["mode_explicit"], d["city"] = "any", True, ""
+            d["state"], d["flow"] = "", False
+            save(uid, d)
+            send(uid, "Фильтр сброшен. Остальные настройки сохранены.", MENU)
     elif value in ("reset_filters", "/resetfilters"):
         d.update(sizes={}, color="", min_price=None, max_price=None, seller_mode="all",
                  original_mode=False, mode="any", mode_explicit=True, city="", state="", flow=False)
@@ -279,7 +332,12 @@ def handle(uid, value, callback=False):
         send(uid, "Фильтры сброшены. Избранное и баланс сохранены.", HOME)
         return
     elif value in ("/help", "help"):
-        send(uid, "Настрой фильтры, затем нажми «Поиск». Параметры сохраняются до сброса.", MENU)
+        send(uid, "Нажми «Поиск» и введи название. Фильтры сохраняются между поисками. "
+             "Изменить или сбросить их можно в разделе «Фильтры». /privacy — данные.", HOME)
+    elif value == "/privacy":
+        send(uid, "Бот хранит ID Telegram, настройки, избранное и баланс. "
+             "Поисковая фраза передаётся Apify. Для ИИ-проверки данные объявления и доступные фото "
+             "передаются Gemini. При поиске по фото фото отправляется Gemini для распознавания.", HOME)
     elif value == "/myid":
         send(uid, f"Твой ID: {uid}")
     elif value.startswith("/add_balance") and admin:
@@ -297,8 +355,10 @@ def handle(uid, value, callback=False):
     elif value in ("/buy", "buy"):
         send(uid, "Для пополнения напиши администратору.", MENU)
     elif value in ("balance", "/balance"):
-        send(uid, "Поиски: " + ("безлимит" if admin else str(d["free"])), MENU)
+        d["state"], d["flow"] = "", False
+        send(uid, "Поиски: " + ("безлимит" if admin else str(d["free"])), HOME)
     elif value in ("sizes", "/sizes"):
+        d["state"], d["flow"] = "", False
         buttons = [(f"{c} · {d['sizes'].get(c, '—')}", "size:" + str(n)) for n, c in enumerate(CATEGORIES)]
         send(uid, "Размеры по категориям", buttons)
     elif value.startswith("size:"):
@@ -310,15 +370,18 @@ def handle(uid, value, callback=False):
         d["state"] = ""
         send(uid, "Размер сброшен.", MENU)
     elif value == "color":
-        d["state"] = "color"
+        d["state"], d["flow"] = "color", False
         send(uid, f"Цвет: {d['color'] or 'любой'}. Введи цвет или «сброс».")
     elif value == "price":
-        d["state"] = "price"
+        d["state"], d["flow"] = "price", False
         send(uid, "Введи диапазон в рублях, например 3000-9000, или «сброс».")
     elif value == "sellers":
-        send(uid, "Тип продавца", [("Личные и секонд-хенд", "seller:personal_used"), ("Личные вещи", "seller:private"), ("Секонд-хенд", "seller:secondhand"),
-             ("Массовые копии", "seller:mass_copy"), ("Все", "seller:all")])
+        d["state"], d["flow"] = "", False
+        send(uid, "Тип продавца сохранится для следующих поисков.", [("Личные + сешка", "seller:personal_used"),
+             ("Личные вещи", "seller:private"), ("Сешка", "seller:secondhand"),
+             ("Пальшопы", "seller:mass_copy"), ("Все", "seller:all")])
     elif value.startswith("seller:"):
+        d["state"] = ""
         mode = value.split(":")[1]
         if mode in ("private", "secondhand", "personal_used", "mass_copy", "all"):
             d["seller_mode"] = mode
@@ -330,7 +393,11 @@ def handle(uid, value, callback=False):
         else:
             send(uid, "Тип продавца сохранён.", MENU)
     elif value in ("orig:yes", "orig:no"):
+        d["state"] = ""
         d["original_mode"] = value == "orig:yes"
+        if d["original_mode"] and d.get("seller_mode") == "mass_copy":
+            d["seller_mode"] = "all"
+            send(uid, "Для проверки оригинальности фильтр «Пальшопы» сброшен.")
         if d.get("flow"):
             d["flow"], d["state"] = False, "query"
             send(uid, "Напиши название вещи на русском или английском. "
@@ -338,8 +405,10 @@ def handle(uid, value, callback=False):
         else:
             send(uid, "Настройка сохранена.", MENU)
     elif value == "original":
+        d["state"], d["flow"] = "", False
         send(uid, "Учитывать признаки оригинальности?", [("Да", "orig:yes"), ("Нет", "orig:no")])
     elif value == "mode":
+        d["state"], d["flow"] = "", False
         send(uid, "Получение", [("Любое", "any_mode"), ("Доставка", "delivery"), ("Личная встреча", "meeting")])
     elif value == "any_mode":
         d["mode"], d["mode_explicit"], d["state"] = "any", True, ""
@@ -379,24 +448,36 @@ def handle(uid, value, callback=False):
                     send(uid, error + ". Попробуй позже.")
                     return
                 item["analysis"] = analysis
-                save(uid, d)
+                with db() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    row = c.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
+                    if row:
+                        latest = json.loads(row[0])
+                        for group in ("last_items", "favorites"):
+                            cached = latest.get(group, {}).get(ident)
+                            if cached:
+                                cached["analysis"] = analysis
+                        c.execute("UPDATE users SET data=? WHERE id=?", (json.dumps(latest, ensure_ascii=False), uid))
             report(uid, item)
+            return
         else:
             send(uid, "Отчёт устарел. Повтори поиск.", HOME)
     elif value in ("search", "/search"):
-        d["flow"], d["state"] = True, ""
-        send(uid, "Каких продавцов показывать?", [("Личные и секонд-хенд", "seller:personal_used"),
-             ("Личные вещи", "seller:private"), ("Секонд-хенд", "seller:secondhand"),
-             ("Массовые копии", "seller:mass_copy"), ("Все", "seller:all")])
+        d["flow"], d["state"], d["pending_query"] = False, "query", ""
+        send(uid, "Напиши название вещи или пришли фото. Использую сохранённые фильтры. "
+             "Фото для распознавания передаётся Gemini. /privacy — данные.",
+             [("📷 Поиск по фото", "photo"), ("🎛 Изменить фильтры", "filters")])
     elif value == "photo":
         d["state"] = "photo"
-        send(uid, "Пришли фото вещи. Можно добавить название в подписи.")
+        send(uid, "Пришли фото вещи. Фото и подпись будут переданы Gemini для распознавания. /privacy — данные.")
     elif value.startswith("category:"):
         category = CATEGORIES[int(value.split(":")[1])]
         query = d.get("pending_query", "")
         d["state"], d["pending_query"] = "", ""
         if query:
+            save(uid, d)
             perform_search(uid, d, query, category)
+            return
         else:
             d["state"] = "query"
             send(uid, "Напиши название вещи.")
@@ -431,6 +512,7 @@ def handle(uid, value, callback=False):
             send(uid, "Город сохранён.", MENU)
         elif state in ("query", "photo"):
             begin_query(uid, d, value)
+            return
     else:
         send(uid, "Выбери действие.", MENU)
     save(uid, d)

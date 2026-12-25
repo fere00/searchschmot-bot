@@ -29,11 +29,14 @@ def db():
 def load(uid):
     with db() as c:
         row = c.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
-    defaults = dict(free=5, sizes={}, color="", mode="delivery", city="", state="",
+    defaults = dict(free=5, sizes={}, color="", mode="any", mode_explicit=False, city="", state="",
                     seller_mode="personal_used", original_mode=True, favorites={}, last_items={},
                     min_price=None, max_price=None, flow=False, pending_query="")
     if row:
         defaults.update(json.loads(row[0]))
+    # Earlier versions enabled delivery automatically.
+    if not defaults.get("mode_explicit"):
+        defaults["mode"] = "any"
     # Older versions stored favorites as IDs only. Keep recoverable cards.
     if isinstance(defaults["favorites"], list):
         old = defaults["favorites"]
@@ -167,7 +170,10 @@ def perform_search(uid, d, query, category):
         ai, err = analyze(item)
         if err:
             failures[err] = failures.get(err, 0) + 1
-            continue
+            # A failed optional analysis must not hide ordinary search results.
+            if d.get("original_mode") or d.get("color") or d.get("seller_mode") != "all":
+                continue
+            ai = {"authenticity": "unknown", "seller_type": "unknown"}
         ok, reason = assess(item, d, category, ai)
         if ok:
             item["analysis"] = ai
@@ -176,6 +182,8 @@ def perform_search(uid, d, query, category):
                 break
         else:
             failures[reason] = failures.get(reason, 0) + 1
+    app.logger.info("search: queries=%s source_errors=%s candidates=%s shown=%s rejected=%s",
+                    len(queries), errors, len(items), len(found), failures)
     if found:
         d["last_items"] = {str(i["id"]): i for i in found}
         if not admin:
@@ -185,7 +193,7 @@ def perform_search(uid, d, query, category):
         send(uid, "Подборка готова.", HOME)
     else:
         if any("ИИ" in k for k in failures):
-            msg = "ИИ не настроен или недоступен."
+            msg = "Не удалось проверить объявления через ИИ. Попробуй поиск со всеми продавцами и без проверки оригинальности."
         elif errors == len(queries):
             msg = "Источник недоступен."
         else:
@@ -309,9 +317,13 @@ def handle(uid, value, callback=False):
     elif value == "original":
         send(uid, "Учитывать признаки оригинальности?", [("Да", "orig:yes"), ("Нет", "orig:no")])
     elif value == "mode":
-        send(uid, "Получение", [("Доставка", "delivery"), ("Личная встреча", "meeting")])
+        send(uid, "Получение", [("Любое", "any_mode"), ("Доставка", "delivery"), ("Личная встреча", "meeting")])
+    elif value == "any_mode":
+        d["mode"], d["mode_explicit"], d["state"] = "any", True, ""
+        send(uid, "Способ получения не ограничен.", MENU)
     elif value == "delivery":
         d["mode"], d["state"] = "delivery", ""
+        d["mode_explicit"] = True
         send(uid, "Выбрана доставка.", MENU)
     elif value == "meeting":
         d["state"] = "city"
@@ -384,6 +396,7 @@ def handle(uid, value, callback=False):
                     send(uid, "Цена сохранена.", MENU)
         elif state == "city":
             d["mode"], d["city"] = "meeting", value.strip()
+            d["mode_explicit"] = True
             send(uid, "Город сохранён.", MENU)
         elif state in ("query", "photo"):
             begin_query(uid, d, value)

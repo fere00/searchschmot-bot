@@ -30,7 +30,7 @@ def load(uid):
     with db() as c:
         row = c.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
     defaults = dict(free=5, sizes={}, color="", mode="any", mode_explicit=False, city="", state="",
-                    seller_mode="personal_used", original_mode=True, favorites={}, last_items={},
+                    seller_mode="all", original_mode=False, favorites={}, last_items={},
                     min_price=None, max_price=None, flow=False, pending_query="")
     if row:
         defaults.update(json.loads(row[0]))
@@ -67,7 +67,7 @@ def api(method, payload):
 HOME = [("🔎 Поиск", "search"), ("🎛 Фильтры", "filters"), ("❤️ Избранное", "favorites")]
 MENU = [("📏 Размеры", "sizes"), ("🎨 Цвет", "color"), ("💰 Цена", "price"),
         ("👤 Продавцы", "sellers"), ("✨ Оригинал", "original"), ("🚚 Получение", "mode"),
-        ("💳 Баланс", "balance"), ("⬅️ Меню", "menu")]
+        ("🔄 Сбросить фильтры", "reset_filters"), ("💳 Баланс", "balance"), ("⬅️ Меню", "menu")]
 
 def send(uid, text, buttons=None):
     payload = dict(chat_id=uid, text=text[:4000])
@@ -149,12 +149,14 @@ def perform_search(uid, d, query, category):
         results, error = search_real_avito(term, limit=20, size=d["sizes"].get(category, ""))
         if error:
             errors.append(error)
+            break  # Do not start another paid run when the source failed.
         if results:
             items = results
             break
     if not items:
-        send(uid, "Источник недоступен или ничего не нашёл. Попробуй позже." if errors
-             else "По запросу ничего не найдено.", HOME)
+        app.logger.warning("Avito source failure: %s", errors)
+        send(uid, ("Не удалось получить объявления от источника. " + errors[0] +
+                   ". Попробуй позже.") if errors else "По запросу ничего не найдено.", HOME)
         return
     candidates = [i for i in items if quick_filter(i, d, category)]
     needs_ai = bool(d.get("original_mode") or d.get("color") or d.get("seller_mode") != "all")
@@ -260,6 +262,12 @@ def handle(uid, value, callback=False):
     elif value == "filters":
         d["state"], d["flow"] = "", False
         send(uid, "Фильтры необязательны. Настройки сохраняются до сброса.", MENU)
+    elif value in ("reset_filters", "/resetfilters"):
+        d.update(sizes={}, color="", min_price=None, max_price=None, seller_mode="all",
+                 original_mode=False, mode="any", mode_explicit=True, city="", state="", flow=False)
+        save(uid, d)
+        send(uid, "Фильтры сброшены. Избранное и баланс сохранены.", HOME)
+        return
     elif value in ("/help", "help"):
         send(uid, "Настрой фильтры, затем нажми «Поиск». Параметры сохраняются до сброса.", MENU)
     elif value == "/myid":
@@ -497,11 +505,11 @@ def assess(item, settings, category, ai):
     if wanted and detected != wanted:
         return False, "color"
     if item.get("copy") or ai.get("authenticity") == "copy_signs":
-        if settings.get("original_mode", True):
+        if settings.get("original_mode", False):
             return False, "copy"
-    if settings.get("original_mode", True) and ai.get("authenticity") != "positive_signs":
+    if settings.get("original_mode", False) and ai.get("authenticity") != "positive_signs":
         return False, "original_unknown"
-    mode = settings.get("seller_mode", "private")
+    mode = settings.get("seller_mode", "all")
     seller = ai.get("seller_type", "unknown")
     if mode == "personal_used" and seller not in ("private", "secondhand"):
         return False, "seller"

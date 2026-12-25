@@ -1,7 +1,10 @@
 import os
 import re
 import urllib.parse
-from apify_client import ApifyClient
+import json
+import urllib.request
+import urllib.error
+import logging
 
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN")
 ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "omkar-cloud/avito-scraper")
@@ -371,33 +374,37 @@ def search_real_avito(query: str, limit: int = 20, size: str = "", color: str = 
         parts.append(_clean(color))
     search_query = " ".join(p for p in parts if p)
 
-    client = ApifyClient(APIFY_TOKEN)
-    search_url = f"https://www.avito.ru/rossiya?q={urllib.parse.quote(search_query)}"
+    # Use the Apify HTTP API directly to avoid SDK version differences.
+    actor = urllib.parse.quote(ACTOR_ID.replace("/", "~"), safe="~")
+    base = "https://api.apify.com/v2"
 
-    run_input = {
-        "searchQueries": [search_query],
-        "startUrls": [{"url": search_url}],
-        "maxItems": limit,
-        "maxResults": limit,
-        "fullDetails": True,
-    }
+    def request_json(url, data=None, timeout=65):
+        req = urllib.request.Request(
+            url, data=json.dumps(data).encode("utf-8") if data is not None else None,
+            headers={"Authorization": "Bearer " + APIFY_TOKEN, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.load(response)
 
     try:
-        run = client.actor(ACTOR_ID).call(run_input=run_input, timeout_secs=45, wait_secs=45)
-        if isinstance(run, dict) and run.get("status") != "SUCCEEDED":
-            return [], "Apify не завершил поиск вовремя"
-        dataset_id = (
-            run.get("defaultDatasetId")
-            if isinstance(run, dict)
-            else getattr(run, "default_dataset_id", None)
-        )
+        run = request_json(
+            f"{base}/acts/{actor}/runs?waitForFinish=60&timeout=60",
+            {"searchQueries": [search_query], "maxResults": limit}
+        ).get("data", {})
+        status = run.get("status")
+        if status != "SUCCEEDED":
+            return [], "Статус запуска Apify: " + str(status or "неизвестен")
+        dataset_id = run.get("defaultDatasetId")
         if not dataset_id:
-            return [], "Apify не вернул dataset_id"
-
-        raw_items = list(client.dataset(dataset_id).iterate_items())
+            return [], "Apify не вернул набор данных"
+        rows = request_json(f"{base}/datasets/{urllib.parse.quote(dataset_id, safe='')}/items?clean=true&limit={int(limit)}", timeout=20)
+        raw_items = [x for x in rows if isinstance(x, dict)
+                     and (x.get("title") or x.get("name") or x.get("titleText"))]
         if not raw_items:
-            return [], "Авито вернул 0 объявлений"
-
+            return [], "Источник не вернул карточек"
         return _normalize_items(raw_items, limit, search_query), None
+    except urllib.error.HTTPError as e:
+        logging.getLogger(__name__).warning("Apify HTTP status %s", e.code)
+        return [], f"Ошибка Apify (HTTP {e.code})"
     except Exception as e:
-        return [], f"Ошибка Apify: {e}"
+        logging.getLogger(__name__).warning("Apify request failed: %s", type(e).__name__)
+        return [], "Ошибка соединения с Apify (" + type(e).__name__ + ")"

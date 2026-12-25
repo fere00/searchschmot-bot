@@ -1,493 +1,413 @@
 import json
+import base64
 import os
-import re
 import sqlite3
-import urllib.parse
+import threading
+import time
 import urllib.request
 from pathlib import Path
-from threading import Thread
-from flask import Flask, request, jsonify
-
-from ai_check import check_legit, rate_seller
+from contextlib import contextmanager
+from flask import Flask, request
 from avito_search import search_real_avito
-
-DB_PATH = Path(__file__).with_name("searchschmot.sqlite3")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
+from filters import quick_filter, assess
+from vision import analyze
+from query import variants, category_for, identify
 
 app = Flask(__name__)
+DB_PATH = os.getenv("DB_PATH", str(Path(__file__).with_name("searchschmot.sqlite3")))
+ADMIN = str(os.getenv("ADMIN_ID", ""))
+CATEGORIES = ("Обувь", "Штаны", "Верх")
 
-
-def _db():
-    return sqlite3.connect(DB_PATH)
-
-
-def init_db():
-    with _db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
-
-
-def is_admin(uid):
-    return bool(ADMIN_ID) and uid == ADMIN_ID
-
+@contextmanager
+def db():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        with c:
+            yield c
+    finally:
+        c.close()
 
 def load(uid):
-    with _db() as conn:
-        row = conn.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
+    with db() as c:
+        row = c.execute("SELECT data FROM users WHERE id=?", (uid,)).fetchone()
+    defaults = dict(free=5, sizes={}, color="", mode="delivery", city="", state="",
+                    seller_mode="personal_used", original_mode=True, favorites={}, last_items={},
+                    min_price=None, max_price=None, flow=False, pending_query="")
     if row:
-        data = json.loads(row[0])
-    else:
-        data = dict(
-            free=5, sizes={}, favorites=[], color="",
-            mode="delivery", city="", state="", last_items=[],
-            seller_mode="nopal", original_mode=True,
-        )
-    data.setdefault("last_items", [])
-    data.setdefault("favorites", [])
-    data.setdefault("seller_mode", "nopal")
-    data.setdefault("original_mode", True)
-    if is_admin(uid):
-        data["free"] = -1
-    return data
-
+        defaults.update(json.loads(row[0]))
+    # Older versions stored favorites as IDs only. Keep recoverable cards.
+    if isinstance(defaults["favorites"], list):
+        old = defaults["favorites"]
+        pool = defaults.get("last_items") or []
+        if isinstance(pool, dict):
+            pool = pool.values()
+        defaults["favorites"] = {str(i["id"]): i for i in pool if str(i["id"]) in map(str, old)}
+    if isinstance(defaults["last_items"], list):
+        defaults["last_items"] = {str(i["id"]): i for i in defaults["last_items"]}
+    return defaults
 
 def save(uid, data):
-    with _db() as conn:
-        conn.execute("INSERT OR REPLACE INTO users VALUES (?,?)",
-                     (uid, json.dumps(data, ensure_ascii=False)))
-
-
-def evaluate_item(item, data, query):
-    q = (query or "").casefold().strip()
-    name = (item.get("name") or "").casefold()
-    note = (item.get("note") or "").casefold()
-    tokens = [t for t in re.split(r"\W+", q) if len(t) >= 2]
-    if tokens and not any(t in name or t in note for t in tokens):
-        return False, -1
-
-    score = 0
-    is_copy = bool(item.get("copy"))
-    seller = item.get("seller", "неизвестно")
-    seller_mode = data.get("seller_mode", "nopal")
-
-    if data.get("original_mode", True) and is_copy and seller_mode != "pal":
-        return False, -1
-
-    if seller_mode == "nopal":
-        if is_copy or seller == "массовый":
-            return False, -1
-    elif seller_mode == "private":
-        if is_copy or seller == "массовый":
-            return False, -1
-        if seller == "личный":
-            score += 5
-    elif seller_mode == "pal":
-        if not (is_copy or seller == "массовый"):
-            return False, -1
-
-    try:
-        rating = float(item.get("rating") or 0)
-    except Exception:
-        rating = 0
-    if rating and rating < 4.5:
-        return False, -1
-    if rating >= 4.5:
-        score += 3
-
-    user_sizes = {
-        str(v).strip().upper()
-        for v in (data.get("sizes") or {}).values()
-        if v and str(v).strip()
-    }
-    item_size = (item.get("size") or "").strip().upper()
-
-    # ЖЁСТКО: если размер выбран — показываем только совпадение
-    if user_sizes:
-        if not item_size or item_size not in user_sizes:
-            return False, -1
-        score += 10
-
-    user_color = (data.get("color") or "").casefold().strip()
-    item_color = (item.get("color") or "").casefold().strip()
-
-    # ЖЁСТКО: если цвет выбран — показываем только совпадение
-    if user_color:
-        if not item_color or item_color != user_color:
-            return False, -1
-        score += 10
-
-    if data.get("mode") == "delivery" and item.get("delivery") is False:
-        return False, -1
-    if data.get("mode") == "meeting" and data.get("city"):
-        ic = (item.get("city") or "").casefold().strip()
-        if ic and ic != data["city"].casefold().strip():
-            return False, -1
-
-    return True, score
-
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO users VALUES (?,?)", (uid, json.dumps(data, ensure_ascii=False)))
 
 def api(method, payload):
     token = os.environ["BOT_TOKEN"]
-    req = urllib.request.Request(
-        "https://api.telegram.org/bot" + token + "/" + method,
-        data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=40) as response:
-        result = json.load(response)
+    req = urllib.request.Request("https://api.telegram.org/bot" + token + "/" + method,
+        data=json.dumps(payload, ensure_ascii=False).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        result = json.load(r)
     if not result.get("ok"):
-        raise RuntimeError("Telegram API error: " + str(result.get("description", "")))
+        raise RuntimeError("Telegram API error")
     return result["result"]
 
+HOME = [("🔎 Поиск", "search"), ("🎛 Фильтры", "filters"), ("❤️ Избранное", "favorites")]
+MENU = [("📏 Размеры", "sizes"), ("🎨 Цвет", "color"), ("💰 Цена", "price"),
+        ("👤 Продавцы", "sellers"), ("✨ Оригинал", "original"), ("🚚 Получение", "mode"),
+        ("💳 Баланс", "balance"), ("⬅️ Меню", "menu")]
 
 def send(uid, text, buttons=None):
-    payload = dict(chat_id=uid, text=text)
+    payload = dict(chat_id=uid, text=text[:4000])
     if buttons:
-        keyboard = []
-        for label, value in buttons:
-            sval = str(value)
-            if sval.startswith(("http://", "https://")):
-                safe = urllib.parse.quote(sval.strip(), safe=":/?&=%-_.#~+,;@!$'()*[]")
-                keyboard.append([{"text": label, "url": safe}])
-            else:
-                keyboard.append([{"text": label, "callback_data": sval}])
-        payload["reply_markup"] = {"inline_keyboard": keyboard}
+        payload["reply_markup"] = {"inline_keyboard": [
+            [{"text": label, ("url" if value.startswith("https://") else "callback_data"): value}]
+            for label, value in buttons]}
     api("sendMessage", payload)
 
-
-MENU = [
-    ("🔎 Поиск", "search"),
-    ("📏 Мои размеры", "sizes"),
-    ("🎨 Цвет", "color"),
-    ("🏷 Продавцы", "seller_menu"),
-    ("✨ Оригинал", "orig_toggle"),
-    ("🚚 Получение", "mode"),
-    ("❤️ Избранное", "favorites"),
-    ("💰 Баланс", "balance"),
-]
-
-
 def card(uid, item):
-    seller = item.get("seller", "неизвестно")
-    if seller == "личный":
-        seller_txt = "Частник"
-    elif seller == "массовый":
-        seller_txt = "Магазин / перекуп / паль"
+    ai = item.get("analysis") or {}
+    seller = {"private": "Личная продажа", "secondhand": "Секонд-хенд",
+              "mass_copy": "Признаки массовой продажи копий", "unknown": "Не определён"}.get(ai.get("seller_type"), "Не определён")
+    reasons = ai.get("authenticity_reasons") or []
+    seller_reasons = ai.get("seller_reasons") or []
+    problems = ai.get("problems") or []
+    def short(values):
+        return "; ".join(str(v) for v in values[:3])[:350] if isinstance(values, list) else ""
+    rating = item.get("rating")
+    rating_text = f"⭐ {rating} · {item.get('reviews') or 0} отзывов" if rating else "⭐ Рейтинг неизвестен"
+    original = "Есть признаки оригинальности" if ai.get("authenticity") == "positive_signs" else "Подлинность не установлена"
+    text = (f"{item['name']} — {item.get('price') or '—'} ₽\n"
+        f"📏 {item.get('size') or '—'} {'✓' if item.get('size') else ''}\n"
+        f"🎨 {ai.get('color') or item.get('color') or '—'} {'✓' if ai.get('color') or item.get('color') else ''}\n"
+        f"👤 {seller}\n{original}\n"
+        f"Почему: {short(reasons) or 'Недостаточно данных'}\n"
+        f"Продавец: {short(seller_reasons) or 'Недостаточно данных'}\n"
+        f"Проблемы: {short(problems) or 'Нет сведений'}\n"
+        f"{rating_text}\n"
+        "ИИ может ошибаться. Подлинность не гарантирована.\n"
+        f"Отзывы: {ai.get('review_summary') or 'Тексты отзывов недоступны'}")
+    buttons = [("❤️ В избранное / убрать", "fav:" + str(item["id"])),
+               ("📋 Полный отчёт", "report:" + str(item["id"]))]
+    url = item.get("url") or ""
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if parsed.scheme == "https" and parsed.hostname in ("avito.ru", "www.avito.ru") and not parsed.path.startswith("/rossiya"):
+        buttons.append(("Открыть на Авито", url))
+    photo = item.get("photo_url")
+    if photo and photo.startswith("https://") and len(text) <= 1024:
+        keyboard = {"inline_keyboard": [
+            [{"text": label, ("url" if value.startswith("https://") else "callback_data"): value}]
+            for label, value in buttons]}
+        try:
+            api("sendPhoto", dict(chat_id=uid, photo=photo, caption=text, reply_markup=keyboard))
+            return
+        except Exception:
+            pass  # Telegram may be unable to fetch the image.
+    send(uid, text, buttons)
+
+def report(uid, item):
+    ai = item.get("analysis") or {}
+    def lines(key):
+        value = ai.get(key)
+        return "\n".join("• " + str(x)[:400] for x in value[:12]) if isinstance(value, list) and value else "Нет данных"
+    reviews = item.get("source_reviews") or []
+    if isinstance(reviews, list):
+        review_text = "\n".join(str(x)[:400] for x in reviews[:5]) or "Тексты недоступны"
     else:
-        seller_txt = "Тип не указан"
+        review_text = "Тексты недоступны"
+    send(uid, f"Отчёт · {item['name']}\n\n"
+         f"Признаки оригинальности\n{lines('authenticity_report')}\n\n"
+         f"Краткая оценка\n{lines('authenticity_reasons')}\n\n"
+         f"Тип продавца\n{lines('seller_reasons')}\n\n"
+         f"Проблемы\n{lines('problems')}\n\n"
+         f"Отзывы\n{ai.get('review_summary') or ''}\n{review_text}\n\n"
+         "Оценка по доступным данным. Подлинность не гарантирована.", [("⬅️ Меню", "menu")])
 
-    rating = item.get("rating") or 0
-    reviews = item.get("reviews") or 0
-    rating_txt = f"⭐ {rating} · {reviews} отзывов" if rating or reviews else "⭐ нет данных по продавцу"
-
-    delivery = item.get("delivery")
-    if delivery is True:
-        deliv_txt = "🚚 Доставка: да"
-    elif delivery is False:
-        deliv_txt = "🚚 Доставка: нет"
+def perform_search(uid, d, query, category):
+    admin = bool(ADMIN) and str(uid) == ADMIN
+    if not admin and d["free"] <= 0:
+        send(uid, "Бесплатные поиски закончились.", HOME)
+        return
+    send(uid, "Ищу и проверяю объявления…")
+    queries = variants(query)
+    # Prefer the model's bilingual names when available; keep the user's query.
+    if os.getenv("VISION_CHAT_URL"):
+        translated, err = identify(query)
+        if not err:
+            import re
+            other = "query_en" if re.search(r"[А-Яа-яЁё]", query) else "query_ru"
+            candidate = str(translated.get(other) or "").strip()
+            if candidate and len(candidate) <= 160:
+                queries = list(dict.fromkeys([query, candidate]))[:2]
+    items, seen, errors = [], set(), 0
+    for term in queries[:2]:
+        results, error = search_real_avito(term, limit=20, size=d["sizes"].get(category, ""))
+        if error:
+            errors += 1
+            continue
+        for item in results:
+            ident = str(item.get("id"))
+            if ident not in seen:
+                seen.add(ident)
+                items.append(item)
+    found, failures = [], {}
+    for item in items:
+        if not quick_filter(item, d, category):
+            continue
+        ai, err = analyze(item)
+        if err:
+            failures[err] = failures.get(err, 0) + 1
+            continue
+        ok, reason = assess(item, d, category, ai)
+        if ok:
+            item["analysis"] = ai
+            found.append(item)
+            if len(found) == 5:
+                break
+        else:
+            failures[reason] = failures.get(reason, 0) + 1
+    if found:
+        d["last_items"] = {str(i["id"]): i for i in found}
+        if not admin:
+            d["free"] -= 1
+        for item in found:
+            card(uid, item)
+        send(uid, "Подборка готова.", HOME)
     else:
-        deliv_txt = "🚚 Доставка: не указана"
+        if any("ИИ" in k for k in failures):
+            msg = "ИИ не настроен или недоступен."
+        elif errors == len(queries):
+            msg = "Источник недоступен."
+        else:
+            msg = "Подходящих объявлений нет."
+        send(uid, msg + " Фильтры сохранены. Можно изменить размер, цвет или цену.", MENU)
 
-    avail = item.get("availability", "active")
-    if avail == "reserved":
-        avail_txt = "⚠️ Зарезервировано"
-    elif avail == "sold":
-        avail_txt = "❌ Продано"
+def begin_query(uid, d, query):
+    category = category_for(query)
+    if category:
+        d["state"] = ""
+        perform_search(uid, d, query, category)
     else:
-        avail_txt = "✅ В продаже"
+        d["pending_query"] = query
+        d["state"] = "category"
+        send(uid, "К какой категории относится вещь?", [(c, "category:" + str(n)) for n, c in enumerate(CATEGORIES)])
 
-    flags = []
-    if item.get("copy"):
-        flags.append("⚠️ В описании слова копии/реплики")
-    if seller == "неизвестно":
-        flags.append("❓ Тип продавца не указан")
-    flags_txt = ("\n" + "\n".join(flags)) if flags else ""
+def photo_data(file_id):
+    info = api("getFile", {"file_id": file_id})
+    token = os.environ["BOT_TOKEN"]
+    path = info["file_path"]
+    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{token}/{path}", timeout=30) as r:
+        data = r.read(8 * 1024 * 1024 + 1)
+        mime = r.headers.get("Content-Type", "image/jpeg").split(";")[0]
+    if len(data) > 8 * 1024 * 1024 or not mime.startswith("image/"):
+        raise ValueError("Invalid image")
+    return "data:" + mime + ";base64," + base64.b64encode(data).decode()
 
-    text = (
-        f"{item['name']} — {item['price']} ₽\n"
-        f"Размер: {item.get('size') or '—'}\n"
-        f"Цвет: {item.get('color') or '—'}\n"
-        f"{rating_txt}\n"
-        f"📍 {item.get('city') or '—'}\n"
-        f"🏷 {seller_txt}{flags_txt}\n"
-        f"{deliv_txt}\n"
-        f"{avail_txt}\n"
-        f"{item.get('note') or ''}\n"
-        f"🔗 {item.get('url') or ''}\n"
-        "SearchSchmot · подлинность не подтверждена"
-    )
-    buttons = [
-        ("❤️ В избранное", "fav:" + str(item["id"])),
-        ("🤖 ИИ-проверка", "ai:" + str(item["id"])),
-    ]
-    if item.get("url"):
-        buttons.append(("🔗 Открыть на Авито", item["url"]))
-    send(uid, text[:4000], buttons)
-
+def handle_photo(uid, photo, caption=""):
+    d = load(uid)
+    if d.get("state") not in ("query", "photo"):
+        send(uid, "Сначала нажми «Поиск».", HOME)
+        return
+    try:
+        image = photo_data(photo[-1]["file_id"])
+        result, err = identify(caption or "", image)
+    except Exception:
+        result, err = {}, "Не удалось прочитать фото"
+    if err:
+        send(uid, err + ". Можно ввести название текстом.")
+        d["state"] = "query"
+    else:
+        query = str(result.get("query_ru") or result.get("query_en") or "").strip()
+        if query:
+            begin_query(uid, d, query)
+        else:
+            d["state"] = "query"
+            send(uid, "Не удалось определить модель. Напиши название вещи.")
+    save(uid, d)
 
 def handle(uid, value, callback=False):
-    data = load(uid)
-    admin = is_admin(uid)
-
+    d = load(uid)
+    admin = bool(ADMIN) and str(uid) == ADMIN
     if value in ("/start", "menu"):
-        data["state"] = ""
-        sm = data.get("seller_mode", "nopal")
-        om = "вкл" if data.get("original_mode", True) else "выкл"
-        extra = "\n👑 Режим админа: ♾ безлимит" if admin else ""
-        send(
-            uid,
-            "SearchSchmot · поиск оригинального шмота\n\n"
-            f"Привет! Я ищу объявления и отсеиваю паль-шопы.{extra}\n"
-            f"Продавцы: {sm} · Оригинал: {om}\n"
-            f"Твой ID: {uid}\n"
-            "Выбери действие:",
-            MENU,
-        )
-
+        d["state"] = ""
+        d["flow"] = False
+        send(uid, "SearchSchmot помогает искать одежду и кроссовки на Авито. "
+             "Настрой фильтры по желанию или сразу начни поиск. "
+             "Оценка оригинальности носит рекомендательный характер.", HOME)
+    elif value == "filters":
+        d["state"], d["flow"] = "", False
+        send(uid, "Фильтры необязательны. Настройки сохраняются до сброса.", MENU)
     elif value in ("/help", "help"):
-        send(
-            uid,
-            "Настрой размеры, цвет, продавцов и получение, затем нажми поиск.\n"
-            "Если выбран размер/цвет — показываются только совпадающие объявления.\n"
-            "Бот не гарантирует оригинальность на 100%.",
-            MENU,
-        )
-
-    elif value == "/myid":
-        send(uid, f"Твой Telegram ID: {uid}\nADMIN_ID в боте: {ADMIN_ID}")
-
-    elif value in ("/search", "search"):
-        data["state"] = "query"
-        send(uid, "Напиши название, например Nike Air Max 95.")
-
-    elif value in ("/balance", "balance"):
-        if admin:
-            send(uid, "Баланс: ♾ Безлимит (админ)", MENU)
-        else:
-            send(uid, f"Бесплатных поисков: {data['free']}\nДля пополнения напиши администратору.", MENU)
-
-    elif value == "buy":
-        send(uid, "Оплата скоро. Напиши администратору, чтобы получить поиски.", MENU)
-
+        send(uid, "Настрой фильтры, затем нажми «Поиск». Параметры сохраняются до сброса.", MENU)
+    elif value in ("balance", "/balance"):
+        send(uid, "Поиски: " + ("безлимит" if admin else str(d["free"])), MENU)
     elif value in ("sizes", "/sizes"):
-        send(
-            uid,
-            "Мои размеры",
-            [
-                (f"{name} · {data['sizes'].get(name, '—')}", "size:" + name)
-                for name in ("Обувь", "Штаны", "Верх")
-            ],
-        )
-
+        buttons = [(f"{c} · {d['sizes'].get(c, '—')}", "size:" + str(n)) for n, c in enumerate(CATEGORIES)]
+        send(uid, "Размеры по категориям", buttons)
     elif value.startswith("size:"):
-        category = value.split(":", 1)[1]
-        data["state"] = "sizevalue:" + category
-        hints = {
-            "Обувь": "Введи EU размер (например 42).",
-            "Штаны": "Введи размер (например 32 или L).",
-            "Верх": "Введи размер, например M.",
-        }
-        send(uid, hints.get(category, "Введи размер."))
-
+        c = CATEGORIES[int(value.split(":")[1])]
+        send(uid, f"{c} · введи размер или «сброс»", [("Сбросить", "clear:" + str(CATEGORIES.index(c)))])
+        d["state"] = "size:" + c
+    elif value.startswith("clear:"):
+        d["sizes"].pop(CATEGORIES[int(value.split(":")[1])], None)
+        d["state"] = ""
+        send(uid, "Размер сброшен.", MENU)
     elif value == "color":
-        data["state"] = "colorvalue"
-        send(uid, "Напиши цвет (красный, чёрный, белый и т.д.). Для сброса — «любой».")
-
-    elif value == "seller_menu":
-        send(
-            uid,
-            "Кого показывать в поиске?",
-            [
-                ("Только частники", "seller_private"),
-                ("Без паль/магазинов", "seller_nopal"),
-                ("Все", "seller_all"),
-                ("Только паль/магазины", "seller_pal"),
-            ],
-        )
-
-    elif value.startswith("seller_"):
-        mode = value.split("_", 1)[1]
-        data["seller_mode"] = mode
-        send(uid, f"Фильтр продавцов: {mode}", MENU)
-
-    elif value == "orig_toggle":
-        data["original_mode"] = not data.get("original_mode", True)
-        send(uid, f"Режим Оригинал: {'включён' if data['original_mode'] else 'выключен'}", MENU)
-
-    elif value == "mode":
-        send(uid, "Как получить вещь?", [("Доставка", "delivery"), ("Личная встреча", "meeting")])
-
-    elif value == "delivery":
-        data["mode"] = "delivery"
-        data["state"] = ""
-        send(uid, "Выбрана доставка.", MENU)
-
-    elif value == "meeting":
-        data["state"] = "cityvalue"
-        send(uid, "Введи город встречи.")
-
-    elif value in ("favorites", "/favorites"):
-        pool = data.get("last_items") or []
-        selected = [i for i in pool if str(i.get("id")) in map(str, data.get("favorites", []))]
-        if not selected:
-            send(uid, "Избранное пока пусто.", MENU)
-        for item in selected[:5]:
-            card(uid, item)
-
-    elif value.startswith("ai:"):
-        item_id = value.split(":", 1)[1]
-        pool = data.get("last_items") or []
-        item = next((i for i in pool if str(i.get("id")) == str(item_id)), None)
-        if not item:
-            send(uid, "Товар не найден. Сделай поиск заново.", MENU)
+        d["state"] = "color"
+        send(uid, f"Цвет: {d['color'] or 'любой'}. Введи цвет или «сброс».")
+    elif value == "price":
+        d["state"] = "price"
+        send(uid, "Введи диапазон в рублях, например 3000-9000, или «сброс».")
+    elif value == "sellers":
+        send(uid, "Тип продавца", [("Личные и секонд-хенд", "seller:personal_used"), ("Личные вещи", "seller:private"), ("Секонд-хенд", "seller:secondhand"),
+             ("Массовые копии", "seller:mass_copy"), ("Все", "seller:all")])
+    elif value.startswith("seller:"):
+        mode = value.split(":")[1]
+        if mode in ("private", "secondhand", "personal_used", "mass_copy", "all"):
+            d["seller_mode"] = mode
+            # Copy-only browsing is incompatible with the original-only filter.
+            if mode == "mass_copy":
+                d["original_mode"] = False
+        if d.get("flow"):
+            send(uid, "Учитывать признаки оригинальности?", [("Да", "orig:yes"), ("Нет", "orig:no")])
         else:
-            send(uid, "🤖 Анализирую фото и описание...")
-            legit = check_legit(item.get("photo_url", ""), item.get("note", ""))
-            seller = rate_seller(
-                item.get("rating", 0),
-                item.get("reviews", 0),
-                item.get("note", ""),
-                item.get("seller", ""),
-            )
-            send(
-                uid,
-                f"{item['name']}\n"
-                f"🔍 Legit Check: {legit}\n"
-                f"👤 Продавец: {seller}\n"
-                "⚠️ ИИ не даёт 100% гарантии. Решение принимай сам.",
-                MENU,
-            )
-
+            send(uid, "Тип продавца сохранён.", MENU)
+    elif value in ("orig:yes", "orig:no"):
+        d["original_mode"] = value == "orig:yes"
+        if d.get("flow"):
+            d["flow"], d["state"] = False, "query"
+            send(uid, "Напиши название вещи на русском или английском. "
+                 "Можно прислать фото с подписью.", [("📷 Поиск по фото", "photo")])
+        else:
+            send(uid, "Настройка сохранена.", MENU)
+    elif value == "original":
+        send(uid, "Учитывать признаки оригинальности?", [("Да", "orig:yes"), ("Нет", "orig:no")])
+    elif value == "mode":
+        send(uid, "Получение", [("Доставка", "delivery"), ("Личная встреча", "meeting")])
+    elif value == "delivery":
+        d["mode"], d["state"] = "delivery", ""
+        send(uid, "Выбрана доставка.", MENU)
+    elif value == "meeting":
+        d["state"] = "city"
+        send(uid, "Введи город встречи.")
+    elif value in ("favorites", "/favorites"):
+        if not d["favorites"]:
+            send(uid, "Избранное пусто.", MENU)
+        for item in d["favorites"].values():
+            card(uid, item)
     elif value.startswith("fav:"):
-        item_id = value.split(":", 1)[1]
-        if item_id in map(str, data.get("favorites", [])):
-            data["favorites"] = [x for x in data["favorites"] if str(x) != item_id]
+        ident = value[4:]
+        if ident in d["favorites"]:
+            del d["favorites"][ident]
             send(uid, "Удалено из избранного.")
         else:
-            data.setdefault("favorites", []).append(item_id)
-            send(uid, "Добавлено в избранное.")
-
-    elif value.startswith("/add_balance") and admin:
-        parts = value.split()
-        if len(parts) == 3:
-            try:
-                target, amount = int(parts[1]), int(parts[2])
-                td = load(target)
-                if is_admin(target):
-                    send(uid, "У админа и так безлимит.")
-                else:
-                    td["free"] += amount
-                    save(target, td)
-                    send(uid, f"Начислено {amount} поисков пользователю {target}.")
-            except ValueError:
-                send(uid, "Формат: /add_balance <user_id> <amount>")
-        else:
-            send(uid, "Формат: /add_balance <user_id> <amount>")
-
-    elif not callback and data["state"]:
-        state = data["state"]
-        data["state"] = ""
-
-        if state.startswith("sizevalue:"):
-            data["sizes"][state.split(":", 1)[1]] = value.strip()
-            send(uid, "Размер сохранён.", MENU)
-
-        elif state == "colorvalue":
-            data["color"] = "" if value.casefold().strip() == "любой" else value.strip()
-            send(uid, "Цвет сохранён.", MENU)
-
-        elif state == "cityvalue":
-            data["mode"], data["city"] = "meeting", value.strip()
-            send(uid, "Город сохранён.", MENU)
-
-        elif state == "query":
-            if not admin and data["free"] <= 0:
-                send(uid, "Бесплатные поиски закончились.", MENU)
+            item = d["last_items"].get(ident)
+            if item:
+                d["favorites"][ident] = item
+                send(uid, "Добавлено в избранное.")
             else:
-                send(uid, "🔎 Ищу на Авито...")
-
-                user_size = ""
-                for key in ("Обувь", "Штаны", "Верх"):
-                    if data["sizes"].get(key):
-                        user_size = str(data["sizes"][key]).strip()
-                        break
-                user_color = (data.get("color") or "").strip()
-
-                real_items, err = search_real_avito(
-                    value, limit=20, size=user_size, color=user_color
-                )
-                if err:
-                    send(uid, f"⚠️ {err}\nПопробуй позже.", MENU)
+                send(uid, "Карточка устарела. Повтори поиск.")
+    elif value.startswith("report:"):
+        ident = value[7:]
+        item = d["last_items"].get(ident) or d["favorites"].get(ident)
+        if item:
+            report(uid, item)
+        else:
+            send(uid, "Отчёт устарел. Повтори поиск.", HOME)
+    elif value in ("search", "/search"):
+        d["flow"], d["state"] = True, ""
+        send(uid, "Каких продавцов показывать?", [("Личные и секонд-хенд", "seller:personal_used"),
+             ("Личные вещи", "seller:private"), ("Секонд-хенд", "seller:secondhand"),
+             ("Все", "seller:all")])
+    elif value == "photo":
+        d["state"] = "photo"
+        send(uid, "Пришли фото вещи. Можно добавить название в подписи.")
+    elif value.startswith("category:"):
+        category = CATEGORIES[int(value.split(":")[1])]
+        query = d.get("pending_query", "")
+        d["state"], d["pending_query"] = "", ""
+        if query:
+            perform_search(uid, d, query, category)
+        else:
+            d["state"] = "query"
+            send(uid, "Напиши название вещи.")
+    elif not callback and d["state"]:
+        state, d["state"] = d["state"], ""
+        if state.startswith("size:"):
+            c = state[5:]
+            if value.casefold().strip() == "сброс":
+                d["sizes"].pop(c, None)
+            else:
+                d["sizes"][c] = value.strip().upper()
+            send(uid, "Размер сохранён.", MENU)
+        elif state == "color":
+            d["color"] = "" if value.casefold().strip() in ("сброс", "любой") else value.strip()
+            send(uid, "Цвет сохранён.", MENU)
+        elif state == "price":
+            import re
+            if value.casefold().strip() == "сброс":
+                d["min_price"], d["max_price"] = None, None
+                send(uid, "Цена сброшена.", MENU)
+            else:
+                match = re.fullmatch(r"\s*(\d+)\s*[-–—]\s*(\d+)\s*", value)
+                if not match or int(match[1]) > int(match[2]):
+                    d["state"] = "price"
+                    send(uid, "Введи диапазон, например 3000-9000.")
                 else:
-                    evaluated = []
-                    for it in real_items:
-                        ok, score = evaluate_item(it, data, value)
-                        if ok:
-                            evaluated.append((score, it))
-                    evaluated.sort(key=lambda x: x[0], reverse=True)
-                    found = [it for _, it in evaluated[:5]]
-                    if found:
-                        if not admin:
-                            data["free"] -= 1
-                        data["last_items"] = found
-                        for item in found:
-                            card(uid, item)
-                        if admin:
-                            send(uid, "Осталось поисков: ♾ Безлимит", MENU)
-                        else:
-                            send(uid, f"Осталось поисков: {data['free']}", MENU)
-                    else:
-                        msg = "Подходящих объявлений не найдено."
-                        if user_size or user_color:
-                            msg += "\nПопробуй сбросить цвет или изменить размер."
-                        send(
-                            uid,
-                            msg,
-                            [
-                                ("Сбросить цвет", "color"),
-                                ("Мои размеры", "sizes"),
-                                ("Продавцы", "seller_menu"),
-                                ("Меню", "menu"),
-                            ],
-                        )
+                    d["min_price"], d["max_price"] = int(match[1]), int(match[2])
+                    send(uid, "Цена сохранена.", MENU)
+        elif state == "city":
+            d["mode"], d["city"] = "meeting", value.strip()
+            send(uid, "Город сохранён.", MENU)
+        elif state in ("query", "photo"):
+            begin_query(uid, d, value)
     else:
         send(uid, "Выбери действие.", MENU)
+    save(uid, d)
 
-    save(uid, data)
-
-
-def process_update(update):
+def process(update):
     try:
         if "callback_query" in update:
             q = update["callback_query"]
-            api("answerCallbackQuery", dict(callback_query_id=q["id"]))
+            api("answerCallbackQuery", {"callback_query_id": q["id"]})
             handle(q["from"]["id"], q.get("data", ""), True)
+        elif "message" in update and "photo" in update["message"]:
+            msg = update["message"]
+            handle_photo(msg["from"]["id"], msg["photo"], msg.get("caption", ""))
         elif "message" in update and "text" in update["message"]:
             msg = update["message"]
             handle(msg["from"]["id"], msg["text"])
-    except Exception as exc:
-        print("Update error:", exc)
-
+    except Exception as e:
+        print("Update failed:", type(e).__name__, flush=True)
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    update = request.get_json(silent=True) or {}
-    Thread(target=process_update, args=(update,)).start()
-    return "ok", 200
-
-
-@app.route("/setup-webhook")
-def setup_webhook():
-    webhook_url = request.url_root.rstrip("/") + "/webhook"
-    try:
-        result = api("setWebhook", dict(url=webhook_url, drop_pending_updates=True))
-        return jsonify({"ok": True, "url": webhook_url, "result": result})
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc), "url": webhook_url}), 500
-
+    secret = os.getenv("WEBHOOK_SECRET", "")
+    if not secret or request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+        return "Forbidden", 403
+    threading.Thread(target=process, args=(request.get_json(silent=True) or {},), daemon=True).start()
+    return "ok"
 
 @app.route("/")
 def index():
-    return "SearchSchmot bot is running"
+    return "SearchSchmot running"
 
-
-init_db()
+if __name__ == "__main__":
+    offset = 0
+    while True:
+        try:
+            for update in api("getUpdates", {"offset": offset, "timeout": 25}):
+                offset = update["update_id"] + 1
+                process(update)
+        except Exception:
+            time.sleep(3)

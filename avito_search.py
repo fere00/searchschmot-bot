@@ -106,6 +106,27 @@ def _extract_photo(item: dict) -> str:
     return ""
 
 
+def _all_photos(item):
+    """Only URLs actually supplied by the source."""
+    urls = []
+    def visit(value):
+        if isinstance(value, str):
+            if value.startswith(("https://", "http://", "//")):
+                url = _clean_photo_url(value)
+                if url not in urls:
+                    urls.append(url)
+        elif isinstance(value, list):
+            for part in value:
+                visit(part)
+        elif isinstance(value, dict):
+            for key in ("url", "src", "imageUrl", "fullUrl", "original", "large", "640x480"):
+                if key in value:
+                    visit(value[key])
+    for key in ("image_urls", "images", "photos", "imageUrls", "image", "photo", "mainPhoto", "imageUrl", "thumbnail", "attachments", "preview", "picture", "pictures"):
+        visit(item.get(key))
+    return urls
+
+
 def _extract_params(item: dict) -> dict:
     out = {}
     for key in ("params", "parameters", "attributes", "properties", "specificParams", "details", "features"):
@@ -326,6 +347,11 @@ def _normalize_items(raw_items, limit: int, query: str):
             "city": location,
             "url": url,
             "photo_url": _extract_photo(item),
+            "photos": _all_photos(item),
+            "description": description,
+            "params": params,
+            "source_reviews": item.get("sellerReviewTexts") or item.get("reviewTexts") or [],
+            "seller_profile": item.get("seller") or item.get("sellerInfo") or item.get("user") or item.get("author") or {},
         })
     return result
 

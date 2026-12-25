@@ -5,6 +5,7 @@ import json
 import urllib.request
 import urllib.error
 import logging
+import time
 
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN")
 ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "omkar-cloud/avito-scraper")
@@ -386,12 +387,25 @@ def search_real_avito(query: str, limit: int = 20, size: str = "", color: str = 
             return json.load(response)
 
     try:
+        # Start once. The API's waitForFinish limit is 60 seconds, while
+        # timeout controls the lifetime of the actor itself.
         run = request_json(
-            f"{base}/acts/{actor}/runs?waitForFinish=60&timeout=60",
+            f"{base}/acts/{actor}/runs?timeout=180",
             {"searchQueries": [search_query], "maxResults": limit}
         ).get("data", {})
+        run_id = run.get("id")
+        deadline = time.monotonic() + 195
+        while run.get("status") in ("READY", "RUNNING", "TIMING-OUT", "ABORTING"):
+            if not run_id or time.monotonic() >= deadline:
+                return [], "Поиск Apify не завершился вовремя"
+            run = request_json(
+                f"{base}/actor-runs/{urllib.parse.quote(str(run_id), safe='')}?waitForFinish=20",
+                timeout=30
+            ).get("data", {})
+            if run.get("status") in ("READY", "RUNNING"):
+                time.sleep(0.5)
         status = run.get("status")
-        if status != "SUCCEEDED":
+        if status not in ("SUCCEEDED", "TIMED-OUT"):
             return [], "Статус запуска Apify: " + str(status or "неизвестен")
         dataset_id = run.get("defaultDatasetId")
         if not dataset_id:
@@ -399,9 +413,15 @@ def search_real_avito(query: str, limit: int = 20, size: str = "", color: str = 
         rows = request_json(f"{base}/datasets/{urllib.parse.quote(dataset_id, safe='')}/items?clean=true&limit={int(limit)}", timeout=20)
         raw_items = [x for x in rows if isinstance(x, dict)
                      and (x.get("title") or x.get("name") or x.get("titleText"))]
+        if not raw_items and status == "TIMED-OUT":
+            return [], "Apify не успел собрать объявления"
         if not raw_items:
             return [], "Источник не вернул карточек"
-        return _normalize_items(raw_items, limit, search_query), None
+        items = _normalize_items(raw_items, limit, search_query)
+        if status == "TIMED-OUT":
+            for item in items:
+                item["partial"] = True
+        return items, None
     except urllib.error.HTTPError as e:
         logging.getLogger(__name__).warning("Apify HTTP status %s", e.code)
         return [], f"Ошибка Apify (HTTP {e.code})"

@@ -142,7 +142,7 @@ def perform_search(uid, d, query, category):
     if not admin and d["free"] <= 0:
         send(uid, "Бесплатные поиски закончились.", HOME)
         return
-    send(uid, "Ищу объявления на Авито…")
+    send(uid, "Ищу объявления на Авито. Источнику иногда нужно до 3 минут…")
     items, errors = [], []
     # Search the original query first. Try its alternative only if empty.
     for term in variants(query)[:2]:
@@ -195,6 +195,8 @@ def perform_search(uid, d, query, category):
             pool.shutdown(wait=False, cancel_futures=True)
     app.logger.warning("Search candidates=%s shown=%s failures=%s", len(candidates), len(found), failures)
     if found:
+        if any(item.get("partial") for item in found):
+            send(uid, "Источник завершился по времени. Показываю собранные объявления.")
         d["last_items"] = {str(i["id"]): i for i in found}
         if not admin:
             d["free"] -= 1

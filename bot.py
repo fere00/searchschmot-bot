@@ -9,9 +9,7 @@ from pathlib import Path
 from contextlib import contextmanager
 from flask import Flask, request
 from avito_search import search_real_avito
-from filters import quick_filter, assess
-from vision import analyze
-from query import variants, category_for, identify
+from ai_check import analyze, identify
 
 app = Flask(__name__)
 DB_PATH = os.getenv("DB_PATH", str(Path(__file__).with_name("searchschmot.sqlite3")))
@@ -45,6 +43,8 @@ def load(uid):
         defaults["favorites"] = {str(i["id"]): i for i in pool if str(i["id"]) in map(str, old)}
     if isinstance(defaults["last_items"], list):
         defaults["last_items"] = {str(i["id"]): i for i in defaults["last_items"]}
+    legacy_modes = {"nopal": "personal_used", "private": "private", "pal": "mass_copy"}
+    defaults["seller_mode"] = legacy_modes.get(defaults.get("seller_mode"), defaults.get("seller_mode"))
     return defaults
 
 def save(uid, data):
@@ -141,7 +141,7 @@ def perform_search(uid, d, query, category):
     send(uid, "Ищу и проверяю объявления…")
     queries = variants(query)
     # Prefer the model's bilingual names when available; keep the user's query.
-    if os.getenv("VISION_CHAT_URL"):
+    if os.getenv("GEMINI_API_KEY"):
         translated, err = identify(query)
         if not err:
             import re
@@ -249,6 +249,22 @@ def handle(uid, value, callback=False):
         send(uid, "Фильтры необязательны. Настройки сохраняются до сброса.", MENU)
     elif value in ("/help", "help"):
         send(uid, "Настрой фильтры, затем нажми «Поиск». Параметры сохраняются до сброса.", MENU)
+    elif value == "/myid":
+        send(uid, f"Твой ID: {uid}")
+    elif value.startswith("/add_balance") and admin:
+        try:
+            _, target, amount = value.split()
+            target, amount = int(target), int(amount)
+            if target <= 0 or amount <= 0:
+                raise ValueError()
+            other = load(target)
+            other["free"] += amount
+            save(target, other)
+            send(uid, "Баланс пополнен.")
+        except ValueError:
+            send(uid, "Формат: /add_balance <user_id> <amount>")
+    elif value in ("/buy", "buy"):
+        send(uid, "Для пополнения напиши администратору.", MENU)
     elif value in ("balance", "/balance"):
         send(uid, "Поиски: " + ("безлимит" if admin else str(d["free"])), MENU)
     elif value in ("sizes", "/sizes"):
@@ -328,7 +344,7 @@ def handle(uid, value, callback=False):
         d["flow"], d["state"] = True, ""
         send(uid, "Каких продавцов показывать?", [("Личные и секонд-хенд", "seller:personal_used"),
              ("Личные вещи", "seller:private"), ("Секонд-хенд", "seller:secondhand"),
-             ("Все", "seller:all")])
+             ("Массовые копии", "seller:mass_copy"), ("Все", "seller:all")])
     elif value == "photo":
         d["state"] = "photo"
         send(uid, "Пришли фото вещи. Можно добавить название в подписи.")
@@ -393,7 +409,7 @@ def process(update):
 @app.route("/webhook", methods=["POST"])
 def webhook():
     secret = os.getenv("WEBHOOK_SECRET", "")
-    if not secret or request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+    if secret and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
         return "Forbidden", 403
     threading.Thread(target=process, args=(request.get_json(silent=True) or {},), daemon=True).start()
     return "ok"
@@ -401,6 +417,108 @@ def webhook():
 @app.route("/")
 def index():
     return "SearchSchmot running"
+
+"""Evidence-based filtering. Unknown evidence never becomes a positive match."""
+import re
+
+COLORS = {
+    "красный": ("красн", "алый", "бордов", "вишн", "малинов", "винный", "кирпич"),
+    "чёрный": ("черн", "чёрн"), "белый": ("бел", "молоч"),
+    "синий": ("син", "голуб", "индиго"), "зелёный": ("зелен", "зелён"),
+    "серый": ("сер", "графит"), "бежевый": ("беж", "песоч"),
+    "розовый": ("розов",), "жёлтый": ("желт", "жёлт"),
+    "оранжевый": ("оранж",), "фиолетовый": ("фиолет",),
+    "коричневый": ("корич",), "хаки": ("хаки",),
+}
+
+def color_family(value):
+    value = str(value or "").casefold().replace("ё", "е").strip()
+    if not value:
+        return ""
+    for family, roots in COLORS.items():
+        if any(value.startswith(root.replace("ё", "е")) for root in roots):
+            return family
+    return value
+
+def quick_filter(item, settings, category):
+    if item.get("availability") in ("sold", "reserved"):
+        return False
+    price = item.get("price") or 0
+    if settings.get("min_price") is not None and (not price or price < settings["min_price"]):
+        return False
+    if settings.get("max_price") is not None and (not price or price > settings["max_price"]):
+        return False
+    size = str(settings.get("sizes", {}).get(category, "")).strip().upper()
+    found = str(item.get("size") or "").strip().upper()
+    if size and found and size != found:
+        return False
+    if settings.get("mode") == "delivery" and item.get("delivery") is not True:
+        return False
+    if settings.get("mode") == "meeting":
+        if not settings.get("city") or str(item.get("city") or "").casefold().strip() != settings["city"].casefold().strip():
+            return False
+    return True
+
+def assess(item, settings, category, ai):
+    if not quick_filter(item, settings, category):
+        return False, "basic"
+    size = str(settings.get("sizes", {}).get(category, "")).strip().upper()
+    found = str(item.get("size") or "").strip().upper()
+    if size and found != size:
+        return False, "size"
+    wanted = color_family(settings.get("color"))
+    detected = color_family(ai.get("color") or item.get("color"))
+    if wanted and detected != wanted:
+        return False, "color"
+    if item.get("copy") or ai.get("authenticity") == "copy_signs":
+        if settings.get("original_mode", True):
+            return False, "copy"
+    if settings.get("original_mode", True) and ai.get("authenticity") != "positive_signs":
+        return False, "original_unknown"
+    mode = settings.get("seller_mode", "private")
+    seller = ai.get("seller_type", "unknown")
+    if mode == "personal_used" and seller not in ("private", "secondhand"):
+        return False, "seller"
+    if mode not in ("all", "personal_used") and seller != mode:
+        return False, "seller"
+    return True, ""
+
+
+"""Bilingual query hints, plus optional vision-assisted query identification."""
+import re
+
+ALIASES = [
+    ("найк", "nike"), ("адидас", "adidas"), ("нью баланс", "new balance"),
+    ("конверс", "converse"), ("пума", "puma"), ("рибок", "reebok"),
+    ("кархарт", "carhartt"), ("конверс", "converse"),
+    ("кроссовки", "sneakers"), ("кеды", "sneakers"), ("куртка", "jacket"),
+    ("футболка", "t-shirt"), ("худи", "hoodie"), ("джинсы", "jeans"),
+    ("штаны", "pants"), ("брюки", "trousers"),
+    ("аир макс", "air max"), ("эйр макс", "air max"),
+    ("джордан", "jordan"), ("данк", "dunk"),
+]
+SIZE_WORDS = {
+    "Обувь": ("кроссов", "кед", "обув", "ботин", "sneaker", "shoe", "air max", "jordan", "dunk"),
+    "Штаны": ("штаны", "брюк", "джинс", "pants", "jeans", "trousers", "jogger"),
+    "Верх": ("куртк", "футбол", "худи", "толстов", "свит", "рубаш", "jacket", "hoodie", "shirt", "sweater"),
+}
+
+def variants(text):
+    original = " ".join(text.strip().split())[:160]
+    if not original:
+        return []
+    translated = original.casefold()
+    for ru, en in sorted(set(ALIASES), key=lambda p: -len(p[0])):
+        translated = translated.replace(ru, en)
+    return list(dict.fromkeys([original, translated]))[:2]
+
+def category_for(text):
+    low = text.casefold()
+    for category, words in SIZE_WORDS.items():
+        if any(word in low for word in words):
+            return category
+    return ""
+
 
 if __name__ == "__main__":
     offset = 0
